@@ -12,6 +12,7 @@ import { RecruiterEmailTemplate } from "../Schema_Models/RecruiterEmailTemplate.
 import { RecruiterEmailAutomation } from "../Schema_Models/RecruiterEmailAutomation.js";
 import { RecruiterEmailGroup } from "../Schema_Models/RecruiterEmailGroup.js";
 import { getAppSettings } from "../Schema_Models/AppSettings.js";
+import { isClientActiveUnpaused } from "../Schema_Models/ClientPaymentLookup.js";
 import { callGemini, GEMINI_JUDGE_MODEL, HAS_GEMINI_CREDENTIALS } from "../Utils/vertexGeminiJudge.js";
 
 const RESUME_API_URL = process.env.RESUME_API_URL || "http://localhost:5000";
@@ -425,11 +426,15 @@ export async function aiGenerateAndSaveTemplate(ownerEmail) {
  * Ensure that an Executive client crossing the threshold has an AI template
  * linked to their automation row. Called by the daily cron pre-pass.
  *
- * Returns "linked" | "skip_no_group" | "skip_already_has_template" | "skip_no_resume" | "error"
+ * Returns "linked" | "skip_client_inactive" | "skip_no_group" | "skip_already_has_template" | "skip_no_resume" | "error"
  */
 export async function ensureAiTemplateForOwner(ownerEmail) {
   const owner = String(ownerEmail || "").toLowerCase().trim();
   if (!owner) return "error";
+
+  // Never build a template or switch automation on for an inactive or paused
+  // client. Fails closed on a DB error.
+  if (!(await isClientActiveUnpaused(owner))) return "skip_client_inactive";
 
   let auto = await RecruiterEmailAutomation.findOne({ ownerEmail: owner });
   let groupId = auto?.group || null;
@@ -476,15 +481,23 @@ export async function aiGenerateTemplateHandler(req, res) {
       const existing = await RecruiterEmailAutomation.findOne({ ownerEmail: owner });
       const groupId = existing?.group || (await findDefaultTechGroup())?._id;
       if (groupId) {
-        const doc = await RecruiterEmailAutomation.findOneAndUpdate(
-          { ownerEmail: owner },
-          {
+        // Linking a template only switches automation on for a live client.
+        // For an inactive or paused one the current flag is left alone, and a
+        // new row starts off.
+        const live = await isClientActiveUnpaused(owner);
+        const linkUpdate = {
+          $set: {
             ownerEmail: owner,
             group: groupId,
             template: tpl._id,
             dailyLimit: clampDailyLimit(existing?.dailyLimit),
-            enabled: true
+            ...(live && { enabled: true })
           },
+          ...(!live && { $setOnInsert: { enabled: false } })
+        };
+        const doc = await RecruiterEmailAutomation.findOneAndUpdate(
+          { ownerEmail: owner },
+          linkUpdate,
           { upsert: true, new: true, setDefaultsOnInsert: true }
         );
         automation = {

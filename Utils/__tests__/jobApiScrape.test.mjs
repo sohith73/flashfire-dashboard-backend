@@ -76,6 +76,19 @@ mock.module("../../Schema_Models/ClientOperationsModel.js", {
   },
 });
 
+// Active/paused gate. Live by default; one test flips it off.
+let clientActive = true;
+mock.module("../../Schema_Models/ClientPaymentLookup.js", {
+  namedExports: {
+    isClientActiveUnpaused: async () => clientActive,
+    ClientPaymentLookup: {},
+    ACTIVE_UNPAUSED_FILTER: { status: "active", isPaused: { $ne: true } },
+    getActiveUnpausedClients: async () => [],
+    getActiveUnpausedEmailSet: async () => new Set(),
+    resolvePaymentEmail: async () => ({ paymentEmail: "", matched: false, clientName: "" }),
+  },
+});
+
 mock.module("../../Schema_Models/UserModel.js", {
   namedExports: {
     UserModel: { findOne: () => ({ select: () => ({ lean: async () => ({ name: "Amelia" }) }) }) },
@@ -1053,4 +1066,27 @@ test("ingest stops and rolls back when a parallel push filled the plan mid-run",
   const r = await ingest({ provider: "indeed", jobs: [indeedJob(1), indeedJob(2)] });
   assert.equal(r.body.pushed, 1);
   assert.equal(created.length, 1, "the job that crossed the plan is rolled back");
+});
+
+// ── inactive or paused client ────────────────────────────────────────
+
+test("an inactive or paused client is refused with 409 before anything is fetched or written", async () => {
+  clientActive = false;
+  try {
+    fetchCalls = [];
+    const before = created.length;
+    const r1 = res();
+    await runJobApiScrape({ params: { email: CLIENT }, body: {} }, r1);
+    assert.equal(r1.code, 409);
+    assert.equal(r1.body.error, "CLIENT_INACTIVE");
+    const r2 = res();
+    await ingestJobApiJobs({ params: { email: CLIENT },
+      body: { provider: "indeed", jobs: [{ title: "Engineer", company: "Acme", applyUrl: "https://acme.example/jobs/1" }] } }, r2);
+    assert.equal(r2.code, 409);
+    assert.equal(r2.body.error, "CLIENT_INACTIVE");
+    assert.equal(fetchCalls.length, 0);
+    assert.equal(created.length, before);
+  } finally {
+    clientActive = true;
+  }
 });

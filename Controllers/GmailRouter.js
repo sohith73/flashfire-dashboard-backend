@@ -18,6 +18,7 @@ import { UserModel } from "../Schema_Models/UserModel.js";
 import { JobModel } from "../Schema_Models/JobModel.js";
 import { ensureAiTemplateForOwner, refreshStaleEducationClaims } from "./RecruiterAiTemplate.js";
 import { isRecruiterSendDay, weekendSkipReason, weekdayName, RECRUITER_SEND_TIMEZONE } from "../Utils/businessDays.js";
+import { getActiveUnpausedEmailSet, isClientActiveUnpaused } from "../Schema_Models/ClientPaymentLookup.js";
 
 const EXECUTIVE_AUTOMATION_THRESHOLD = 200;
 // Counts a job toward the threshold if it is in any "active pipeline" status:
@@ -597,6 +598,7 @@ router.post("/automation/run-now", async (req, res) => {
       no_emails: "The selected recruiter group has no emails.",
       no_recipients: "No new recipients available to send to.",
       no_gmail: "No Gmail account is connected for this user.",
+      client_inactive: "This client is inactive or paused. Recruiter emails are off until they are active again.",
       weekend: weekendSkipReason()
     };
 
@@ -621,6 +623,9 @@ router.post("/automation/run-now", async (req, res) => {
     // answered like the other two send routes: 409, with the day named.
     if (result.status === "weekend") {
       return res.status(409).json({ ok: false, status: "weekend", error: result.reason || messages.weekend });
+    }
+    if (result.status === "client_inactive") {
+      return res.status(409).json({ ok: false, status: "client_inactive", error: messages.client_inactive });
     }
     return res.status(400).json({
       ok: false,
@@ -648,6 +653,15 @@ router.post("/automation/resend", async (req, res) => {
       return res.status(404).json({ error: "Log entry not found" });
     }
     const ownerEmailLc = log.ownerEmail.toLowerCase();
+
+    // No mail goes out for an inactive or paused client, retries included.
+    if (!(await isClientActiveUnpaused(ownerEmailLc))) {
+      return res.status(409).json({
+        ok: false,
+        status: "client_inactive",
+        error: "This client is inactive or paused. Resend is blocked until they are active again."
+      });
+    }
 
     // A retry of Friday's failure can wait for Monday; the recipient sees a
     // weekend mail either way.
@@ -873,9 +887,14 @@ async function runAiTemplatePrePass() {
       .lean();
     if (!executiveUsers.length) return;
 
+    // Only live clients get a template. Building one for an inactive client
+    // costs a GPT call and would switch their automation back on.
+    const activeSet = await getActiveUnpausedEmailSet();
+
     for (const u of executiveUsers) {
       const email = (u.email || "").toLowerCase();
       if (!email) continue;
+      if (!activeSet.has(email)) continue;
       const count = await JobModel.countDocuments(pipelineCountFilter(email));
       if (count < EXECUTIVE_AUTOMATION_THRESHOLD) continue;
 
@@ -910,6 +929,12 @@ function istDayKey(date) {
 // Returns a structured status the caller can surface to the operator.
 async function processAutomation(automation, { force = false } = {}) {
   if (!automation) return { status: "no_config" };
+
+  // Inactive or paused client: send nothing. Fails closed on a DB error.
+  const ownerForGate = String(automation.ownerEmail || "").toLowerCase();
+  if (!(await isClientActiveUnpaused(ownerForGate))) {
+    return { status: "client_inactive" };
+  }
 
   // Monday to Friday only, and NOT forceable. `force` exists to let an operator
   // re-run a day that was already claimed; it is not a licence to put cold
@@ -1069,6 +1094,16 @@ export async function runRecruiterAutomationDailyJob() {
     return;
   }
 
+  // Built once per night. If it cannot be read, nothing is sent: mailing a
+  // paused client is worse than skipping a night.
+  let activeEmails;
+  try {
+    activeEmails = await getActiveUnpausedEmailSet();
+  } catch (e) {
+    console.error(`[RecruiterAutomation] could not load active clients, sending nothing tonight: ${e?.message}`);
+    return;
+  }
+
   // Pre-pass: for any Executive user crossing the threshold whose automation
   // row exists with a group set but no template, build an AI template (resume +
   // profile -> GPT) and link it. Defaults dailyLimit=20, enabled=true.
@@ -1082,6 +1117,11 @@ export async function runRecruiterAutomationDailyJob() {
     .populate("template");
 
   for (const automation of automations) {
+    const ownerLc = String(automation?.ownerEmail || "").toLowerCase();
+    if (!activeEmails.has(ownerLc)) {
+      console.log(`[RecruiterAutomation] skip ${ownerLc}: client_inactive`);
+      continue;
+    }
     try {
       const result = await processAutomation(automation, { force: false });
       if (result.status === "sent") {
