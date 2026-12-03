@@ -62,6 +62,31 @@ export function targetPages(medical, threePage = false) {
   return medical ? MEDICAL_PAGES : STANDARD_PAGES;
 }
 
+// Custom-section bullets for the PDF. The PDF server prints custom-section lines
+// as plain paragraphs but passes HTML through untouched, so the bullets are added
+// to the payload here (the saved resume keeps the plain text). Layout matches the
+// experience points. Keep in sync with customSectionBullets.ts in the dashboard
+// frontend.
+const TYPED_BULLET = /^\s*[•\-–]\s+/;
+const bulletRow = (text) =>
+  `<div style="padding-left:9px;text-indent:-9px;margin-bottom:3px;">` +
+  `<span style="display:inline-block;width:9px;text-indent:0;">&bull;</span>${text}</div>`;
+
+export function bulletizeCustomSectionContent(content) {
+  return String(content ?? "")
+    .split("\n")
+    .map((line) => line.replace(TYPED_BULLET, ""))
+    .filter((line) => line.trim() !== "")
+    .map(bulletRow)
+    .join("\n");
+}
+
+export function withBulletedCustomSections(sections) {
+  return (Array.isArray(sections) ? sections : []).map((s) =>
+    typeof s?.content === "string" ? { ...s, content: bulletizeCustomSectionContent(s.content) } : s
+  );
+}
+
 const hasText = (s) => typeof s === "string" && s.trim() !== "";
 
 // The body /v1/generate-pdf takes, built exactly as the job card's Download
@@ -104,7 +129,7 @@ export function buildPdfPayload({ optimizedResume, resumeData, medical, scale })
     education: d.education || [],
     publications: d.publications || [],
     certifications: d.certifications || [],
-    customSections: d.customSections || [],
+    customSections: withBulletedCustomSections(d.customSections),
     checkboxStates: { showSummary, showProjects, showLeadership, showPublications, showCertifications },
     sectionTitles: sectionTitlesFrom({ sectionTitles: o.sectionTitles, resumeData: d }),
     sectionOrder: order,
