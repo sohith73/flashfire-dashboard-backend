@@ -449,6 +449,8 @@ async function processJob(job) {
     summary: checkboxStates.showSummary !== false ? resumePayload.summary : '',
     projects: checkboxStates.showProjects ? resumePayload.projects : [],
     leadership: checkboxStates.showLeadership ? resumePayload.leadership : [],
+    // Skills switched off in the builder: not sent to the AI, so it cannot change them.
+    skills: checkboxStates.showSkills !== false ? resumePayload.skills : [],
     publications: resumePayload.publications || []
   };
   delete filteredResume.certifications;
@@ -490,6 +492,8 @@ async function processJob(job) {
   for (const field of ['certifications', 'therapeuticAreas', 'customSections']) {
     if (resumePayload[field] !== undefined) optimizedData[field] = resumePayload[field];
   }
+  // Skills switched off: keep the client's original skills in the saved copy.
+  if (checkboxStates.showSkills === false) optimizedData.skills = resumePayload.skills ?? [];
 
   // Guard: if Gemini dropped work experience entries, restore the missing originals.
   // The prompt instructs Gemini to keep all entries but it sometimes ignores this.
@@ -545,6 +549,7 @@ async function processJob(job) {
   for (const field of ['certifications', 'therapeuticAreas', 'customSections']) {
     if (resumePayload[field] !== undefined) baselineForDiff[field] = resumePayload[field];
   }
+  if (checkboxStates.showSkills === false) baselineForDiff.skills = resumePayload.skills ?? [];
   const changesMade = buildOptimizationChangesMade(baselineForDiff, optimizedData);
 
   await JobModel.findByIdAndUpdate(job._id, {
@@ -556,6 +561,7 @@ async function processJob(job) {
         showSummary: checkboxStates.showSummary !== false,
         showProjects: checkboxStates.showProjects || false,
         showLeadership: checkboxStates.showLeadership || false,
+        showSkills: checkboxStates.showSkills !== false,
         showPublications: checkboxStates.showPublications || false,
         showTherapeuticAreas: checkboxStates.showTherapeuticAreas || false,
         version: (job.optimizedResume?.version || 0) + 1,

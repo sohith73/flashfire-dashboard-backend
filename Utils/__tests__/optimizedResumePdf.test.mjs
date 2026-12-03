@@ -11,6 +11,9 @@ import {
   findBestScale,
   isMedicalResume,
   isThreePageResume,
+  leadershipSubtitleRows,
+  withExpandedLeadershipSubtitles,
+  bulletizeCustomSectionContent,
   parseOptimizedAt,
   resumePdfFilename,
   targetPages,
@@ -207,4 +210,43 @@ test("resume JSON on old rows is read inline, and nothing saved is 'missing'", a
   assert.deepEqual(await loadOptimizedResumeData({ storageType: "r2" }), { ok: false, reason: "missing" });
   const r = await loadOptimizedResumeData({ storageType: "r2", resumeDataR2Key: "/test/flashfirejobs/x.json" }, { getJSON: async () => ({ success: false }) });
   assert.deepEqual(r, { ok: false, reason: "storage" });
+});
+
+test("a single plain leadership subtitle keeps its look; two or more become bullets", () => {
+  assert.deepEqual(leadershipSubtitleRows({ subtitle: "Plain line" }), [{ text: "Plain line", bullet: false }]);
+  assert.deepEqual(leadershipSubtitleRows({ subtitle: "- typed" }), [{ text: "typed", bullet: true }]);
+  assert.deepEqual(leadershipSubtitleRows({ subtitle: "a", extraSubtitles: ["", "b"] }), [
+    { text: "a", bullet: true },
+    { text: "b", bullet: true },
+  ]);
+  assert.deepEqual(leadershipSubtitleRows({ subtitle: "", extraSubtitles: [] }), []);
+});
+
+test("leadership subtitles go to the PDF as full-width date-less entries", () => {
+  const out = withExpandedLeadershipSubtitles([
+    { id: "r1", title: "Chair", duration: "2024 - Present", subtitle: "one", extraSubtitles: ["two"] },
+    { id: "r2", title: "Member", subtitle: "" },
+  ]);
+  assert.equal(out.length, 4);
+  assert.equal(out[0].title, "Chair");
+  assert.equal(out[0].duration, "2024 - Present");
+  assert.equal(out[0].subtitle, "");
+  assert.equal("extraSubtitles" in out[0], false);
+  assert.equal(out[1].duration, "");
+  assert.match(out[1].title, /&bull;<\/span>one<\/span>$/);
+  assert.match(out[2].title, /&bull;<\/span>two<\/span>$/);
+  assert.deepEqual(out[3], { id: "r2", title: "Member", subtitle: "" });
+});
+
+test("skills switched off are left out of the PDF; on (or unset) keeps them", () => {
+  const withSkills = { ...resume, skills: [{ id: "1", category: "Data", skills: "SQL" }] };
+  assert.equal(buildPdfPayload({ optimizedResume: { showSkills: false }, resumeData: withSkills, medical: false, scale: 1 }).skills.length, 0);
+  assert.equal(buildPdfPayload({ optimizedResume: { showSkills: true }, resumeData: withSkills, medical: false, scale: 1 }).skills.length, 1);
+  assert.equal(buildPdfPayload({ optimizedResume: {}, resumeData: withSkills, medical: false, scale: 1 }).skills.length, 1);
+});
+
+test("custom section lines become bullets without doubling a typed one", () => {
+  const html = bulletizeCustomSectionContent("one\n\n- two");
+  assert.equal((html.match(/&bull;/g) || []).length, 2);
+  assert.ok(!html.includes("- two"));
 });

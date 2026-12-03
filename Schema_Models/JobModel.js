@@ -219,6 +219,11 @@ export const JobSchema = new mongoose.Schema({
       type: Boolean,
       default: false
     },
+    // Skills section on/off. Defaults to on so existing job cards are unchanged.
+    showSkills: {
+      type: Boolean,
+      default: true
+    },
     // Medical resume "Therapeutic Areas" section (plain text, never AI-optimized)
     showTherapeuticAreas: {
       type: Boolean,

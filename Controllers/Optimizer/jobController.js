@@ -129,6 +129,7 @@ export const saveChangedSession = async (req, res) => {
                          showSummary: optimizedResume.showSummary ?? true,
                          showProjects: optimizedResume.showProjects ?? false,
                          showLeadership: optimizedResume.showLeadership ?? true,
+                         showSkills: optimizedResume.showSkills ?? true,
                          showPublications: optimizedResume.showPublications ?? false,
                          showTherapeuticAreas: optimizedResume.showTherapeuticAreas ?? false,
                          version: (job.optimizedResume?.version || 0) + 1, // Increment version
@@ -576,6 +577,7 @@ export const getOptimizedResumesForDocuments = async (req, res) => {
                     showSummary: job.optimizedResume.showSummary,
                     showProjects: job.optimizedResume.showProjects,
                     showLeadership: job.optimizedResume.showLeadership,
+                    showSkills: job.optimizedResume.showSkills,
                     showPublications: job.optimizedResume.showPublications,
                     sectionTitles: job.optimizedResume.sectionTitles || {},
                     storageType: storageType,
