@@ -26,6 +26,7 @@ import {
   countPdfPages,
   findBestScale,
   isMedicalResume,
+  isThreePageResume,
   parseOptimizedAt,
   resumePdfFilename,
   targetPages,
@@ -207,7 +208,7 @@ export async function getSpeedyApplyOptimizedResumePdf(req, res) {
           return res.status(429).json({ error: "rate_limited", retryAfter: wait, message: `Too many resumes built. Try again in ${Math.ceil(wait / 60)} min.` });
         }
         builds.fail(email); // records the build; the limiter counts any event
-        pending = findBestScale((scale) => renderPdf(payloadFor(scale)), targetPages(medical));
+        pending = findBestScale((scale) => renderPdf(payloadFor(scale)), targetPages(medical, isThreePageResume(job.optimizedResume, loaded.data)));
         inFlight.set(key, pending);
         pending.then((b) => remember(key, b), () => {}).finally(() => inFlight.delete(key));
       }

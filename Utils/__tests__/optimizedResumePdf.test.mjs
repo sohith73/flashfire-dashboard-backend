@@ -10,6 +10,7 @@ import {
   countPdfPages,
   findBestScale,
   isMedicalResume,
+  isThreePageResume,
   parseOptimizedAt,
   resumePdfFilename,
   targetPages,
@@ -35,6 +36,12 @@ test("V=2 in the resume JSON, or version 2 on the job, is the medical template",
   assert.equal(isMedicalResume({}, {}), false);
   assert.equal(targetPages(true), 2);
   assert.equal(targetPages(false), 1);
+  // V=3 is the 3-page template: medical layout, 3-page target
+  assert.equal(isMedicalResume({ version: 0 }, { V: 3 }), true);
+  assert.equal(isThreePageResume({ version: 0 }, { V: 3 }), true);
+  assert.equal(isThreePageResume({ version: 3 }, null), true);
+  assert.equal(isThreePageResume({ version: 2 }, { V: 2 }), false);
+  assert.equal(targetPages(true, true), 3);
 });
 
 test("a standard resume is built the way the job card's Download builds it", () => {

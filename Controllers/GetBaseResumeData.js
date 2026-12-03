@@ -85,7 +85,7 @@ export default async function GetBaseResumeData(req, res) {
             showLeadership: !!cb.showLeadership,
             showPublications: !!cb.showPublications,
             sectionOrder,
-            // Reflect the assigned template version (0/1 = normal, 2 = medical)
+            // Reflect the assigned template version (0/1 = normal, 2 = medical, 3 = 3-page)
             // so the frontend renders ResumePreview vs ResumePreviewMedical.
             version: typeof u.V === "number" ? u.V : 0,
             createdAt: u.createdAt || null,
