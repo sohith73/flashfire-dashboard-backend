@@ -8,7 +8,7 @@
 //
 //   - which sections show, in which order, under which headings
 //     (ResumePreview.tsx for a standard resume, ResumePreviewMedical.tsx for V=2)
-//   - the page target: a standard resume is 1 page, a medical one is 2
+//   - the page target: a standard resume is 1 page, a medical one is 2, a 3-page (V=3) one is 3
 //     (utils/medicalPdfPageRule.ts in the dashboard)
 //   - the scale: the operator drags a 0.5 to 1.5 slider until the resume fills
 //     its pages without spilling. findBestScale does the same search.
@@ -21,6 +21,7 @@ import { sectionTitlesFrom } from "./sectionTitles.js";
 
 export const STANDARD_PAGES = 1;
 export const MEDICAL_PAGES = 2;
+export const THREE_PAGE_PAGES = 3;
 
 // The dashboard slider runs 0.5 to 1.5. The search walks a 0.02 grid of it,
 // which is about 6 renders and lands within 2% of the best fill.
@@ -41,12 +42,23 @@ const DEFAULT_ORDER = [
 
 // V=2 is the medical template. The job card reads it from the resume JSON
 // first and the job's optimizedResume.version second (JobModal.tsx).
-export function isMedicalResume(optimizedResume, resumeData) {
-  const v = resumeData?.V ?? optimizedResume?.version ?? 0;
-  return Number(v) === 2;
+// V=3 is the 3-page template: it uses the medical layout (so it counts as
+// "medical" for rendering) but its PDF must be 3 pages, not 2.
+export function templateVersion(optimizedResume, resumeData) {
+  return Number(resumeData?.V ?? optimizedResume?.version ?? 0);
 }
 
-export function targetPages(medical) {
+export function isMedicalResume(optimizedResume, resumeData) {
+  const v = templateVersion(optimizedResume, resumeData);
+  return v === 2 || v === 3;
+}
+
+export function isThreePageResume(optimizedResume, resumeData) {
+  return templateVersion(optimizedResume, resumeData) === 3;
+}
+
+export function targetPages(medical, threePage = false) {
+  if (threePage) return THREE_PAGE_PAGES;
   return medical ? MEDICAL_PAGES : STANDARD_PAGES;
 }
 
