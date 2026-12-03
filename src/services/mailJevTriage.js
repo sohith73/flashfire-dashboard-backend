@@ -8,16 +8,21 @@
 // correct (interview, assessment reminder, offer, English and French
 // rejection, auto-ack, job alert, course promo, OTP), ~0.4 s per call.
 //
-// Same contract as mailAiTriage.triageMail: always resolves, ok:false on any
-// failure so the caller can fall back. Usage is recorded under mail-triage with
-// the versioned model id Jev reports (e.g. jev-1.14.0), priced by aiRateCard.
+// Jev is the only engine for this step. URL and model are fixed here in code;
+// there is no env switch and no chat-model fallback. The one runtime input is
+// the secret TYPESAFE_API_KEY.
 //
-// Env: TYPESAFE_API_KEY (on/off switch), TYPESAFE_API_URL, TYPESAFE_MODEL.
+// Always resolves. On failure it returns ok:false with `transient` set when a
+// retry can help (timeout, network, 401, 429, 5xx, missing key), so the poll
+// worker can hold the mail and try again next hour instead of guessing.
+// Usage is recorded under mail-triage with the versioned model id Jev reports
+// (e.g. jev-1.14.0), priced by aiRateCard.
 
-import { recordAiUsage, AI_USAGE_SOURCES } from "../../Utils/aiUsage.js";
+import { recordAiUsage, recordAiFailure, AI_USAGE_SOURCES } from "../../Utils/aiUsage.js";
 
-export const JEV_DEFAULT_URL = "https://api.typesafe.ai/v1/systemone";
-export const JEV_DEFAULT_MODEL = "jev-latest";
+export const JEV_URL = "https://api.typesafe.ai/v1/systemone";
+// jev-latest is TypeSafe's alias for the newest Jev (jev-1.14.0 as of Dec 2026).
+export const JEV_MODEL = "jev-latest";
 const TIMEOUT_MS = 15000;
 const MAX_STATE_CHARS = 6000;
 
@@ -39,14 +44,18 @@ export const JEV_CRITERIA = Object.freeze({
 
 const trim = (v) => String(v ?? "").trim();
 
-/** Jev is on when a key is set. */
+/** The key is the only thing read from the environment; it is a secret, not a switch. */
 export function jevConfig(env = process.env) {
-  return {
-    apiKey: trim(env.TYPESAFE_API_KEY),
-    url: trim(env.TYPESAFE_API_URL) || JEV_DEFAULT_URL,
-    model: trim(env.TYPESAFE_MODEL) || JEV_DEFAULT_MODEL,
-  };
+  return { apiKey: trim(env.TYPESAFE_API_KEY), url: JEV_URL, model: JEV_MODEL };
 }
+
+/**
+ * HTTP statuses worth retrying on the next poll: a bad or missing key (fixed by
+ * a deploy), rate limits, and every 5xx (529 is TypeSafe's "overloaded"). Other
+ * 4xx answers (400, 413, 422) would fail the same way again.
+ */
+const TRANSIENT_4XX = new Set([401, 408, 425, 429]);
+export const isTransientStatus = (status) => TRANSIENT_4XX.has(Number(status)) || Number(status) >= 500;
 
 /** Jev's 0-1 confidence -> the high / medium / low the pipeline gates on. */
 export function confidenceBand(p) {
@@ -57,13 +66,19 @@ export function confidenceBand(p) {
   return "low";
 }
 
-function fail(error, model = JEV_DEFAULT_MODEL) {
-  return { ok: false, category: "none", confidence: "", reason: "", model, error: String(error || "unknown").slice(0, 300) };
+function fail(error, { model = JEV_MODEL, transient = true } = {}) {
+  return { ok: false, transient, category: "none", confidence: "", reason: "", model, error: String(error || "unknown").slice(0, 300) };
 }
 
-export async function jevTriage({ from, subject, bodyText, snippet }, { fetchImpl = fetch, env = process.env } = {}) {
+export async function jevTriage(mail, deps = {}) {
+  const r = await askJev(mail, deps);
+  if (!r.ok) recordAiFailure({ source: AI_USAGE_SOURCES.MAIL_TRIAGE, model: JEV_MODEL, error: r.error });
+  return r;
+}
+
+async function askJev({ from, subject, bodyText, snippet }, { fetchImpl = fetch, env = process.env } = {}) {
   const cfg = jevConfig(env);
-  if (!cfg.apiKey) return fail("TYPESAFE_API_KEY not configured", cfg.model);
+  if (!cfg.apiKey) return fail("TYPESAFE_API_KEY not configured");
 
   const body = trim(bodyText) || trim(snippet) || "(empty body)";
   const state = [`From: ${from || "unknown"}`, `Subject: ${subject || "(no subject)"}`, "", body.slice(0, MAX_STATE_CHARS)].join("\n");
@@ -83,18 +98,19 @@ export async function jevTriage({ from, subject, bodyText, snippet }, { fetchImp
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      return fail(`Jev HTTP ${res.status}: ${text.slice(0, 200)}`, cfg.model);
+      return fail(`Jev HTTP ${res.status}: ${text.slice(0, 200)}`, { transient: isTransientStatus(res.status) });
     }
     const data = await res.json();
     const model = trim(data?.model) || cfg.model;
     recordAiUsage({ source: AI_USAGE_SOURCES.MAIL_TRIAGE, model, usage: data?.usage });
 
     const a = data?.answers?.category;
-    if (!a || typeof a.choice !== "string") return fail("Jev returned no answer", model);
+    if (!a || typeof a.choice !== "string") return fail("Jev returned no answer", { model });
     const category = Object.hasOwn(JEV_CRITERIA, a.choice) ? a.choice : "none";
     const p = Number(a.confidence);
     return {
       ok: true,
+      transient: false,
       category,
       confidence: confidenceBand(p),
       reason: `jev: ${category} (${Number.isFinite(p) ? p.toFixed(2) : "?"})`,
@@ -102,8 +118,32 @@ export async function jevTriage({ from, subject, bodyText, snippet }, { fetchImp
       error: "",
     };
   } catch (e) {
-    return fail(e?.name === "AbortError" ? `Jev timeout after ${TIMEOUT_MS}ms` : e?.message, cfg.model);
+    return fail(e?.name === "AbortError" ? `Jev timeout after ${TIMEOUT_MS}ms` : e?.message);
   } finally {
     clearTimeout(timer);
   }
+}
+
+// --- Hold and retry (used by mailPollWorker) -------------------------------
+
+// A mail Jev could not read (outage, rate limit, bad key) is not stored: the
+// cursor stays below it and the next hourly poll reads it again. After this
+// many hours it is stored as "not checked" (aiTriageRan false + aiTriageError)
+// so one bad mail cannot hold a mailbox back forever.
+export const JEV_RETRY_HOURS = 12;
+
+/** Whether a mail Jev failed on is still young enough to wait for the next poll. */
+export function withinJevRetryWindow(internalDate, now = Date.now()) {
+  const t = Number(internalDate);
+  return Number.isFinite(t) && t > 0 && now - t < JEV_RETRY_HOURS * 3600 * 1000;
+}
+
+/**
+ * Where the cursor may move after a poll. With nothing held it is the newest
+ * mail handled. With a mail held for a Jev retry it stays just below that mail
+ * (never behind where it already was; the 120 s overlap re-lists the held mail).
+ */
+export function nextCursor({ previous = 0, maxInternalDate = 0, heldBefore = 0 }) {
+  if (!heldBefore) return maxInternalDate;
+  return Math.max(Number(previous) || 0, Math.min(maxInternalDate, heldBefore - 1));
 }

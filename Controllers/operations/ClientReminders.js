@@ -331,6 +331,56 @@ export const updateClientReminderConfig = async (req, res) => {
 };
 
 /* ------------------------------------------------------------------ */
+/* POST /operations/reminders/auto-reject                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Switch mail auto-reject on or off for one client, and nothing else.
+ *
+ * The clients-tracking "Client Mails" tab calls this server to server. It is
+ * narrower than PUT /operations/reminders on purpose: that one rewrites the
+ * reminder items too, and a one-field switch has no business touching them.
+ *
+ * The off-to-on flip is read from the update's own pre-image (new: false), so
+ * two clicks racing each other start the catch-up once, not twice. A client
+ * with no config yet is created with the catalogue defaults, same as the PUT.
+ *
+ * Body: { clientEmail, enabled: boolean, updatedBy? }
+ * 200 { success, data: { clientEmail, mailAutoRejectEnabled, autoRejectBackfill: "started" | null } }
+ * 400 bad email or `enabled` not a boolean. 500 on a DB failure.
+ */
+export const setClientMailAutoReject = async (req, res) => {
+  const clientEmail = readClientEmail(req, res);
+  if (!clientEmail) return undefined;
+  const { enabled, updatedBy } = req.body || {};
+  if (enabled !== true && enabled !== false) {
+    return res.status(400).json({ success: false, message: "enabled must be true or false" });
+  }
+
+  try {
+    const now = getCurrentISTTime();
+    const before = await ClientReminderConfig.findOneAndUpdate(
+      { clientEmail },
+      {
+        $set: { mailAutoRejectEnabled: enabled, updatedBy: String(updatedBy || "").slice(0, 120), updatedAt: now },
+        $setOnInsert: { clientEmail, createdAt: now, history: [], items: sanitizeItemsInput([], []) }
+      },
+      { upsert: true, new: false, setDefaultsOnInsert: true }
+    ).lean();
+
+    const turnedOn = enabled === true && before?.mailAutoRejectEnabled !== true;
+    if (turnedOn) startAutoRejectBackfill(clientEmail);
+
+    return res.status(200).json({
+      success: true,
+      data: { clientEmail, mailAutoRejectEnabled: enabled, autoRejectBackfill: turnedOn ? "started" : null }
+    });
+  } catch (err) {
+    return fail(res, err, "setClientMailAutoReject", "Failed to save the auto-reject setting");
+  }
+};
+
+/* ------------------------------------------------------------------ */
 /* POST /operations/reminders/jev-backfill                             */
 /* ------------------------------------------------------------------ */
 

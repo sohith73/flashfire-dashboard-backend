@@ -1,5 +1,5 @@
-// AI triage: every mail the regexes do not flag gets a gpt-4o-mini read, and a
-// learned exclusion that hid a genuine mail switches itself off. OpenAI is a
+// AI triage: every mail the regexes do not flag gets a Jev read, and a
+// learned exclusion that hid a genuine mail switches itself off. Jev is a
 // fake fetch; Mongo model methods are swapped in place.
 
 import { test, beforeEach, afterEach } from "node:test";
@@ -20,16 +20,16 @@ const BQ = {
   bodyText: "Hello Mudassar, thanks for your application to B&Q for the position of Showroom Project Coordinator. I'd like to invite you to an interview, which will take up to an hour."
 };
 
-const fakeOpenAi = (content, { status = 200 } = {}) => {
+const fakeJev = (choice, confidence, { status = 200 } = {}) => {
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push({ url, body: JSON.parse(init.body) });
     if (status !== 200) return { ok: false, status, text: async () => "boom" };
-    return { ok: true, json: async () => ({ model: "gpt-4o-mini", usage: {}, choices: [{ message: { content } }] }) };
+    return { ok: true, json: async () => ({ model: "jev-1.14.0", usage: { input_tokens: 10, output_tokens: 1 }, answers: { category: { type: "choice", choice, confidence } } }) };
   };
   return { fetchImpl, calls };
 };
-const env = { OPENAI_API_KEY: "sk-test" };
+const env = { TYPESAFE_API_KEY: "apikey_test", OPENAI_API_KEY: "sk-test" };
 
 // -- the sender bug that hid the B&Q invite ---------------------------------
 
@@ -48,30 +48,39 @@ test("the B&Q invite is a regression fixture no learned exclusion may match", ()
 
 // -- triageMail ---------------------------------------------------------------
 
-test("triage: sends the mail to gpt-4o-mini and returns the category it found", async () => {
-  const { fetchImpl, calls } = fakeOpenAi(JSON.stringify({ category: "interview", confidence: "high", reason: "invites to an interview" }));
+test("triage: sends the mail to Jev, and only to Jev, and returns the category it found", async () => {
+  const { fetchImpl, calls } = fakeJev("interview", 0.97);
   const t = await triageMail({ ...BQ, rulesCategory: "job-alert" }, { fetchImpl, env });
-  assert.deepEqual([t.ok, t.category, t.confidence], [true, "interview", "high"]);
-  assert.equal(calls[0].body.model, "gpt-4o-mini");
-  assert.equal(calls[0].body.temperature, 0);
-  assert.match(calls[0].body.messages[1].content, /Keyword rules said: job-alert/);
-  assert.match(calls[0].body.messages[1].content, /Showroom Project Coordinator/);
+  assert.deepEqual([t.ok, t.category, t.confidence, t.model], [true, "interview", "high", "jev-1.14.0"]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://api.typesafe.ai/v1/systemone");
+  assert.equal(calls[0].body.model, "jev-latest");
+  assert.match(calls[0].body.state, /Showroom Project Coordinator/);
 });
 
-test("triage: unknown categories read as none, unknown confidence as low", async () => {
-  const { fetchImpl } = fakeOpenAi(JSON.stringify({ category: "party-invite", confidence: "very" }));
-  const t = await triageMail(BQ, { fetchImpl, env });
+test("triage: an answer outside the five categories reads as none", async () => {
+  const t = await triageMail(BQ, { fetchImpl: fakeJev("party-invite", 0.9).fetchImpl, env });
   assert.equal(t.category, "none");
-  assert.equal(t.confidence, "low");
 });
 
-test("triage: fail-soft on HTTP error, bad JSON and a missing key; never throws", async () => {
-  assert.equal((await triageMail(BQ, { ...fakeOpenAi("", { status: 500 }), env })).ok, false);
-  assert.equal((await triageMail(BQ, { ...fakeOpenAi("not json"), env })).ok, false);
-  assert.equal((await triageMail(BQ, { fetchImpl: async () => { throw new Error("net down"); }, env })).ok, false);
-  const noKey = await triageMail(BQ, { fetchImpl: fakeOpenAi("{}").fetchImpl, env: {} });
-  assert.equal(noKey.ok, false);
-  assert.match(noKey.error, /OPENAI_API_KEY/);
+test("triage: Jev failing never falls back to OpenAI, never throws, and says whether a retry can help", async () => {
+  const seen = [];
+  const down = async (url) => { seen.push(url); return { ok: false, status: 503, text: async () => "down" }; };
+  const r503 = await triageMail(BQ, { fetchImpl: down, env });
+  assert.deepEqual([r503.ok, r503.transient], [false, true]);
+  assert.deepEqual(seen, ["https://api.typesafe.ai/v1/systemone"], "one call, to Jev, no chat-model call after it");
+
+  const r422 = await triageMail(BQ, { ...fakeJev("none", 1, { status: 422 }), env });
+  assert.deepEqual([r422.ok, r422.transient], [false, false], "a malformed request fails the same way next hour");
+  const r429 = await triageMail(BQ, { ...fakeJev("none", 1, { status: 429 }), env });
+  assert.equal(r429.transient, true);
+  const net = await triageMail(BQ, { fetchImpl: async () => { throw new Error("net down"); }, env });
+  assert.deepEqual([net.ok, net.transient], [false, true]);
+
+  let called = false;
+  const noKey = await triageMail(BQ, { fetchImpl: async () => { called = true; }, env: { OPENAI_API_KEY: "sk-test" } });
+  assert.deepEqual([noKey.ok, noKey.transient, called], [false, true, false]);
+  assert.match(noKey.error, /TYPESAFE_API_KEY/);
 });
 
 test("triageFlags: only a working, medium-or-high call on a real category flags", () => {
@@ -118,7 +127,7 @@ test("retireExclusionRule: no id, already disabled or a DB error all return quie
 test("pipeline: every mail the rules did not flag goes to triage, and a find takes the normal path", () => {
   const worker = read("../../src/services/mailPollWorker.js");
   assert.deepEqual([...RULE_FLAGGED_CATEGORIES].sort(), ["assessment", "interview", "offer", "rejection"]);
-  assert.match(worker, /if \(!RULE_FLAGGED_CATEGORIES\.has\(learned\.category\)\) \{\s*const t = await triageMail\(/);
+  assert.match(worker, /if \(!RULE_FLAGGED_CATEGORIES\.has\(learned\.category\)\) \{\s*const t = jevDown\s*\? \{[^}]*\}\s*: await triageMail\(/);
   assert.match(worker, /fromTriage = triageFlags\(t\)/);
   // The verifier still runs on a triage find; nothing skips it.
   assert.match(worker, /const verdict = await verifyMilestoneMail\(/);

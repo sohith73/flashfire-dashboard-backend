@@ -34,7 +34,7 @@ export async function isJevWatchOn(ownerEmail) {
 const ENGINE_JEV = "jev";
 const ENGINE_FALLBACK = "fallback";
 
-/** "jev-1.14.0" -> jev; anything else that ran is the chat-model fallback. */
+/** "jev-1.14.0" -> jev. Triage is Jev-only now; "fallback" only appears on digests from before that. */
 export function triageEngine(model) {
   return /^jev/i.test(String(model || "")) ? ENGINE_JEV : ENGINE_FALLBACK;
 }

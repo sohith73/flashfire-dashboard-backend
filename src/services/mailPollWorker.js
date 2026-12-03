@@ -60,6 +60,7 @@ import { isJevWatchOn, jevWatchRow, postJevWatch } from "./mailJevWatch.js";
 import { shouldSuppressSender, recordVerdict } from "./mailVerifierLearning.js";
 import { applyLearnedExclusions, proposeAndStoreExclusion, retireExclusionRule } from "./mailRegexLearner.js";
 import { triageMail, triageFlags, RULE_FLAGGED_CATEGORIES } from "./mailAiTriage.js";
+import { withinJevRetryWindow, nextCursor } from "./mailJevTriage.js";
 import { notifyUsefulMailLine, isGmailAuthError, errorText } from "../../Utils/discordMailNotify.js";
 import { jobSourceForMail } from "./mailJobSource.js";
 import {
@@ -602,6 +603,13 @@ async function pollWithSource({ user, source, state, client, mailbox, ownerEmail
 
   let posted = 0;
   let maxInternalDate = state.lastInternalDate || 0;
+  // Jev retry state for this tick: the oldest held mail, how many were held,
+  // and the first retryable Jev error. Once Jev has failed that way the rest of
+  // this mailbox's mail waits too, instead of paying a 15 s timeout each.
+  let heldBefore = 0;
+  let held = 0;
+  let jevDown = "";
+  const cursor = () => nextCursor({ previous: state.lastInternalDate, maxInternalDate, heldBefore });
   // Jev watch: operators switched this client on to see each AI decision on
   // Discord. null when off, so the loop below costs nothing extra.
   const jevWatch = fresh.length && (await isJevWatchOn(ownerEmail)) ? [] : null;
@@ -638,9 +646,11 @@ async function pollWithSource({ user, source, state, client, mailbox, ownerEmail
 
       // AI triage: EVERY mail the regexes (or a learned exclusion) left as
       // something other than interview / assessment / offer / rejection gets a
-      // gpt-4o-mini read. When it finds one, the mail continues under that
-      // category, so the verifier below still decides before any client email.
-      // Fail-soft: a failed call leaves the rules result as it was.
+      // Jev read. When it finds one, the mail continues under that category,
+      // so the verifier below still decides before any client email.
+      // When Jev cannot answer, the mail is held for the next poll (see
+      // JEV_RETRY_HOURS in mailJevTriage.js); past that window it is stored
+      // as not checked and the rules result stands. No other model reads it.
       let ai = learned;
       let fromTriage = false;
       let triageFields = {};
@@ -659,17 +669,29 @@ async function pollWithSource({ user, source, state, client, mailbox, ownerEmail
       if (skipTriage) {
         triageFields = { aiTriageSkipped: skipTriage, rulesCategory: learned.category, excludedByRule: learned.excludedByRule || "" };
       } else if (!RULE_FLAGGED_CATEGORIES.has(learned.category)) {
-        const t = await triageMail({
-          from: msg.meta.from,
-          subject: msg.meta.subject,
-          bodyText: msg.bodyText,
-          snippet: msg.snippet,
-          rulesCategory: learned.category
-        });
+        const t = jevDown
+          ? { ok: false, transient: true, category: "none", confidence: "", reason: "", model: "", error: jevDown }
+          : await triageMail({
+              from: msg.meta.from,
+              subject: msg.meta.subject,
+              bodyText: msg.bodyText,
+              snippet: msg.snippet,
+              rulesCategory: learned.category
+            });
+        if (!t.ok && t.transient) {
+          jevDown = jevDown || t.error || "Jev unavailable";
+          if (withinJevRetryWindow(msg.internalDate)) {
+            // Not stored, cursor kept below it: the next poll reads it again.
+            heldBefore = heldBefore ? Math.min(heldBefore, msg.internalDate) : msg.internalDate;
+            held++;
+            continue;
+          }
+        }
         fromTriage = triageFlags(t);
         triageModel = t.model || "";
         triageFields = {
           aiTriageRan: t.ok,
+          aiTriageModel: triageModel,
           aiTriageCategory: t.category,
           aiTriageConfidence: t.confidence,
           aiTriageReason: t.reason,
@@ -872,19 +894,22 @@ async function pollWithSource({ user, source, state, client, mailbox, ownerEmail
       // An auth failure mid-loop means every remaining message will fail too —
       // bail out of the mailbox rather than burning 24 more Gmail calls.
       if (isGmailAuthError(errorText(err))) {
-        return handleMailboxError({ err, state, client, mailbox, user, partialPosted: posted, maxInternalDate });
+        return handleMailboxError({ err, state, client, mailbox, user, partialPosted: posted, maxInternalDate: cursor() });
       }
       console.warn(`[mail-poll] ${mailbox}: message ${messageId} failed: ${errorText(err)}`);
     }
   }
 
   if (jevWatch?.length) await postJevWatch({ client, mailbox, rows: jevWatch });
+  if (held) {
+    console.warn(`[mail-triage] ${mailbox}: Jev could not read ${held} mail(s), held for the next poll: ${jevDown}`);
+  }
 
   await GmailPollState.updateOne(
     { _id: state._id },
     {
       $set: {
-        lastInternalDate: maxInternalDate,
+        lastInternalDate: cursor(),
         lastPolledAt: new Date(),
         lastSuccessAt: new Date(),
         consecutiveFailures: 0,
@@ -897,8 +922,8 @@ async function pollWithSource({ user, source, state, client, mailbox, ownerEmail
   );
 
   await markMailboxHealthy(user);
-  console.log(`[mail-poll] ${mailbox}: checked=${fresh.length} posted=${posted} via=${user.kind || "oauth"}`);
-  return { mailbox, checked: fresh.length, posted };
+  console.log(`[mail-poll] ${mailbox}: checked=${fresh.length} posted=${posted} held=${held} via=${user.kind || "oauth"}`);
+  return { mailbox, checked: fresh.length, posted, held };
 }
 
 // handleMailboxError: classify, persist, and (for auth failures) alert Discord

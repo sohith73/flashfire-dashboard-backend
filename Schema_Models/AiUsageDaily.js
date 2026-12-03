@@ -48,6 +48,12 @@ const aiUsageDailySchema = new mongoose.Schema({
     // Calls that came back without usage — if this is non-zero the day's cost
     // is an UNDER-count, and the report says so instead of quietly rounding down.
     callsMissingUsage: { type: Number, default: 0 },
+    // Calls that got no answer at all (timeout, HTTP error, bad key, no credit).
+    // Written by recordAiFailure on rows of their own (calls stays 0), so the
+    // client-tracking Client Mails tab can warn when Jev stops answering.
+    callsFailed: { type: Number, default: 0 },
+    lastFailureAt: { type: Date, default: null },
+    lastFailure: { type: String, default: "" },
 }, { timestamps: true });
 
 aiUsageDailySchema.index({ day: 1, source: 1, model: 1 }, { unique: true });
