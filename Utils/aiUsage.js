@@ -80,6 +80,23 @@ export async function recordAiUsage({ source, model, usage, calls = 1, day = nul
     }
 }
 
+// recordAiFailure: count a call that got no answer. Same fire-and-forget rules
+// as recordAiUsage. `error` is our own one-line summary (status + a short body
+// excerpt), never a request header, so no key can end up here.
+export async function recordAiFailure({ source, model, error = "", day = null, now = new Date() }) {
+    try {
+        if (!source || !model) return;
+        const key = { day: day || istDay(now), source: String(source), model: String(model) };
+        await AiUsageDaily.updateOne(
+            key,
+            { $inc: { callsFailed: 1 }, $set: { lastFailureAt: now, lastFailure: String(error || "").slice(0, 200) } },
+            { upsert: true }
+        );
+    } catch (err) {
+        console.warn("[aiUsage] failure record failed:", err?.message);
+    }
+}
+
 // getDailyUsage — every (source, model) bucket for one IST day, priced.
 // Returns rows plus a total, and `complete:false` when any call came back
 // without usage so the caller can label the number as a floor, not a fact.
@@ -91,7 +108,8 @@ export async function getDailyUsage(day = istDay()) {
         console.warn("[aiUsage] read failed:", err?.message);
         return { day, rows: [], totalUsd: 0, totalInr: 0, complete: true, fxRate: FX_USD_INR };
     }
-    const rows = docs.map((d) => {
+    // Rows written only by recordAiFailure have no calls and cost nothing.
+    const rows = docs.filter((d) => (d.calls || 0) > 0).map((d) => {
         const p = priceTokens({
             model: d.model,
             inputTokens: d.inputTokens,

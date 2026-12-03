@@ -1,5 +1,8 @@
-// Which AI endpoint, key and model the mail pipeline calls (triage, verifier,
-// summarizer, regex learner). One place, so switching provider is env only.
+// Which chat endpoint, key and model the mail steps that write text call: the
+// verifier (company, role, reason), the regex learner (patterns) and the
+// summarizer. The triage second look is not here: it is TypeSafe Jev only,
+// fixed in code (src/services/mailJevTriage.js). Jev answers choice questions
+// and does not generate text, so these steps cannot move to it.
 //
 //   MAIL_AI_API_URL   OpenAI-compatible chat-completions URL. Default OpenAI.
 //   MAIL_AI_API_KEY   Key for that URL. Used ONLY together with MAIL_AI_API_URL,

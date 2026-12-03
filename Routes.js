@@ -99,6 +99,7 @@ import {
   setClientReminderPaymentEmail,
   sendClientReminderNow,
   runClientJevBackfill,
+  setClientMailAutoReject,
   previewClientReminder,
   getClientReminderHistory,
   listReminderDeliveries
@@ -797,6 +798,7 @@ app.put('/operations/reminders', requireOpsKey, updateClientReminderConfig);
 app.post('/operations/reminders/payment-email', requireOpsKey, setClientReminderPaymentEmail);
 app.post('/operations/reminders/send-now', requireOpsKey, sendClientReminderNow);
 app.post('/operations/reminders/jev-backfill', requireOpsKey, runClientJevBackfill);
+app.post('/operations/reminders/auto-reject', requireOpsKey, setClientMailAutoReject);
 app.post('/operations/reminders/preview', requireOpsKey, previewClientReminder);
 app.post('/operations/reminders/history', requireOpsKey, getClientReminderHistory);
 app.post('/operations/reminders/deliveries', requireOpsKey, listReminderDeliveries);

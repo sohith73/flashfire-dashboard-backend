@@ -82,6 +82,9 @@ const MailDigestSchema = new mongoose.Schema(
     // milestone or rejection path (the verifier still decides).
     rulesCategory: { type: String, default: "" },
     aiTriageRan: { type: Boolean, default: false },
+    // Model id the triage call reported, e.g. "jev-1.14.0". Older digests have
+    // none; their aiTriageReason starts with "jev:" when Jev read them.
+    aiTriageModel: { type: String, default: "" },
     aiTriageCategory: { type: String, default: "" }, // interview|assessment|offer|rejection|none
     aiTriageConfidence: { type: String, default: "" },
     aiTriageReason: { type: String, default: "" },
