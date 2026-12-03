@@ -283,3 +283,123 @@ test("empty inputs are safe", () => {
   assert.equal(matchRejectionToJob(undefined, undefined).status, "no_match");
   assert.equal(matchRejectionToJob(mail({ subject: "x" }), [job("Acme", "Engineer")]).status, "no_match");
 });
+
+// -- German market (Dec 2026: subsidiaries, German legal forms, cut titles) ----
+
+test("German legal forms pop, including 'GmbH & Co. KG' and 'e.V.'", () => {
+  assert.deepEqual(companyTokens("Eggersmann Gruppe GmbH & Co. KG"), ["eggersmann", "gruppe"]);
+  assert.deepEqual(companyTokens("ABOUT YOU SE & Co. KG"), ["about", "you"]);
+  assert.deepEqual(companyTokens("Henkel AG & Co. KGaA"), ["henkel"]);
+  assert.deepEqual(companyTokens("Die TUM Campus Heilbronn gGmbH"), ["die", "tum", "campus", "heilbronn"]);
+  assert.deepEqual(companyTokens("Acme Software UG (haftungsbeschränkt)"), ["acme", "software"]);
+  assert.deepEqual(companyTokens("Freunde der Musik e.V."), ["freunde", "der", "musik"]);
+  assert.deepEqual(companyTokens("Siemens Healthineers SE"), ["siemens", "healthineers"]);
+  assert.deepEqual(companyTokens("Hearth & Home Technologies"), ["hearth", "and", "home", "technologies"], "an inner 'and' stays");
+});
+
+test("German filler words and bare gender markers are not role words", () => {
+  assert.deepEqual(titleTokens("Projektleiter für Digitalisierung im Quereinstieg m/w/d"), ["projektleiter", "digitalisierung", "quereinstieg"]);
+  assert.equal(titleSimilarity("Project Manager Continuing Education (m/w/d) – im ", "Project Manager Continuing Education (m/w/d)"), 1);
+  assert.equal(titleSimilarity("Projektplaner (w/m/div.) - Gebiet Büchel", "Projektplaner w/m/div. - Gebiet Büchel"), 1);
+});
+
+test("German sender display: 'Hiring-Team von X' and '<Name> von X' name the company", () => {
+  const f = extractMailFacts({ from: '"Hiring-Team von SAP IT Business Systeme " <notifications@smartrecruiters.com>', subject: "Your application" });
+  assert.deepEqual(f.companies.map((c) => c.name), ["SAP IT Business Systeme"]);
+  assert.deepEqual(extractMailFacts({ from: '"Recruiting-Team von Acme GmbH" <x@personio.de>' }).companies.map((c) => c.name), ["Acme GmbH"]);
+  assert.deepEqual(extractMailFacts({ from: '"Anna Schmidt von Globex" <x@personio.de>' }).companies.map((c) => c.name), ["Globex"]);
+  // A surname particle is not a company.
+  assert.deepEqual(extractMailFacts({ from: '"Ursula von der Leyen" <x@personio.de>' }).companies.map((c) => c.name), ["Ursula von der Leyen"]);
+});
+
+test("same group: a subsidiary named by the verifier matches the parent's card on an identical role", () => {
+  const dhl = [job("DHL Express Germany GmbH", "Project & Process Manager (m/w/d)")];
+  const r = matchRejectionToJob(mail({ from: "DHL <x@dhl.com>", subject: "Ihre Bewerbung", company: "DHL Group", jobTitle: "Project & Process Manager (m/w/d)" }), dhl);
+  assert.equal(r.status, "matched");
+  assert.equal(r.candidates[0].companyLevel, "weak");
+
+  const bosch = [job("Bosch Group", "Projektplaner (w/m/div.) - Gebiet Büchel")];
+  const r2 = matchRejectionToJob(mail({ from: "x@bosch.com", subject: "Absage", company: "Bosch Sicherheitssysteme GmbH", jobTitle: "Projektplaner (w/m/div.) - Gebiet Büchel" }), bosch);
+  assert.equal(r2.status, "matched");
+});
+
+test("same group: ALDI SÜD mail with a different role leaves the ALDI Nord card alone", () => {
+  const jobs = [job("ALDI Nord", "Strategic IT Project Manager (m/w/d)")];
+  const r = matchRejectionToJob(mail({ from: "x@aldi-sued.de", subject: "Ihre Bewerbung", company: "ALDI SÜD", jobTitle: "Projektmanagement Specialist (m/w/d)" }), jobs);
+  assert.equal(r.status, "no_match");
+});
+
+test("same group: never enough without a role, and generic first words are not a group", () => {
+  const jobs = [job("Bosch Group", "Data Analyst")];
+  const r = matchRejectionToJob(mail({ from: "x@smartrecruiters.com", subject: "Your application", company: "Bosch Rexroth AG" }), jobs);
+  assert.equal(r.status, "no_match");
+  const db = [job("Deutsche Bank", "Data Analyst")];
+  const r2 = matchRejectionToJob(mail({ from: "x@smartrecruiters.com", subject: "Your application", company: "Deutsche Telekom", jobTitle: "Data Analyst" }), db);
+  assert.equal(r2.status, "no_match", "Deutsche Telekom is not Deutsche Bank");
+});
+
+test("same group: the card at the very company named outranks a sister company's card", () => {
+  const exact = job("Bosch Thermotechnik GmbH", "Data Analyst");
+  const sister = job("Bosch Rexroth AG", "Data Analyst");
+  const r = matchRejectionToJob(mail({ from: "x@smartrecruiters.com", subject: "Ihre Bewerbung", company: "Bosch Thermotechnik GmbH", jobTitle: "Data Analyst" }), [sister, exact]);
+  assert.equal(r.status, "matched");
+  assert.equal(r.jobId, exact.jobID);
+});
+
+test("same group: a sister company's recent rejection does not block a role-less mail", () => {
+  const jobs = [
+    job("Bosch Thermotechnik GmbH", "Data Analyst"),
+    job("Bosch Rexroth AG", "Controller", "rejected by Mail", { updatedAt: "8/11/2026, 10:00:00 am" })
+  ];
+  const r = matchRejectionToJob(mail({ from: "Bosch Thermotechnik <x@bosch-thermotechnik.com>", subject: "Ihre Bewerbung", company: "Bosch Thermotechnik GmbH" }), jobs);
+  assert.equal(r.status, "matched");
+});
+
+test("truncated card title: the half word at the 50-char cap is ignored when the mail backs it up", () => {
+  // Mail title ends on the card's last whole word.
+  const sodexo = [job("Sodexo Services GmbH", "Projektmanager Technisches Facility Management (Me")];
+  const r = matchRejectionToJob(
+    mail({ from: "x@sodexo.com", subject: "Deine Bewerbung", company: "Sodexo Services GmbH", jobTitle: "Projektmanager Technisches Facility Management" }),
+    sodexo
+  );
+  assert.equal(r.status, "matched");
+  // The mail's next word extends the fragment ("drive" -> "driven"), title longer than the card.
+  const bosch = [job("Bosch Group", "Graduate Specialist Program (Trainee) – Data-drive")];
+  const r2 = matchRejectionToJob(
+    mail({ from: "x@bosch.com", subject: "Ihre Bewerbung", company: "Bosch Thermotechnik GmbH", jobTitle: "Graduate Specialist Program (Trainee) – Data-driven Operations and Supply Chain" }),
+    bosch
+  );
+  assert.equal(r2.status, "matched");
+});
+
+test("truncated card title guard: a cut word the mail does not extend is still a real difference", () => {
+  // Card cut at "Pl"; the mail's word after "Nord" is "Betrieb", which does not
+  // extend "Pl", so this is a different posting. Without the guard the card minus
+  // "Pl" would score 0.91 against it.
+  const t = "Senior Projektmanager Windenergie Offshore Nord Planung".slice(0, 50);
+  assert.equal(t, "Senior Projektmanager Windenergie Offshore Nord Pl");
+  assert.ok(titleSimilarity("Senior Projektmanager Windenergie Offshore Nord", "Senior Projektmanager Windenergie Offshore Nord Betrieb") >= 0.9);
+  const jobs = [job("Deutscher Bauservice GmbH", t)];
+  const r = matchRejectionToJob(
+    mail({ from: "x@bauservice.de", subject: "Ihre Bewerbung", company: "Deutscher Bauservice GmbH", jobTitle: "Senior Projektmanager Windenergie Offshore Nord Betrieb" }),
+    jobs
+  );
+  assert.equal(r.status, "no_match", "'Betrieb' does not start with 'Pl'");
+  // ...while the same card does match the posting it was cut from.
+  const r1 = matchRejectionToJob(
+    mail({ from: "x@bauservice.de", subject: "Ihre Bewerbung", company: "Deutscher Bauservice GmbH", jobTitle: "Senior Projektmanager Windenergie Offshore Nord Planung" }),
+    jobs
+  );
+  assert.equal(r1.status, "matched");
+  // Mail ends somewhere else entirely: no help from the cut.
+  const jobs2 = [job("Deutscher Bauservice GmbH", "(Senior) Projektmanager (m/w/d) mit Erfahrung im A")];
+  const r2 = matchRejectionToJob(
+    mail({ from: "x@bauservice.de", subject: "Ihre Bewerbung", company: "Deutscher Bauservice GmbH", jobTitle: "(Senior) Projektmanager (m/w/d)" }),
+    jobs2
+  );
+  assert.equal(r2.status, "no_match");
+  // A title under the cap is never treated as cut.
+  const jobs3 = [job("Sodexo", "Projektmanager Facility Management (Me")];
+  const r3 = matchRejectionToJob(mail({ from: "x@sodexo.com", subject: "x", company: "Sodexo", jobTitle: "Projektmanager Facility Management" }), jobs3);
+  assert.equal(r3.status, "no_match");
+});

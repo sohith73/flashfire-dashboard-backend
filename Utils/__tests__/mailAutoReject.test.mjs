@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 const { JobModel } = await import("../../Schema_Models/JobModel.js");
 const { MailDigest } = await import("../../Schema_Models/MailDigest.js");
 const { ClientReminderConfig } = await import("../../Schema_Models/ClientReminderConfig.js");
-const { autoRejectForDigest, autoRejectGate, isAutoRejectEnabled, isClientAutoRejectOn, AUTO_REJECT_STATUS } = await import(
+const { autoRejectForDigest, autoRejectGate, isAutoRejectEnabled, isClientAutoRejectOn, AUTO_REJECT_STATUS, backfillClientAutoReject, unclaimedRejectionFilter } = await import(
   "../../src/services/mailAutoReject.js"
 );
 
@@ -46,7 +46,7 @@ beforeEach(() => {
   jobWrites = [];
   claimResult = { modifiedCount: 1 };
   jobResult = { modifiedCount: 1 };
-  saved = { find: JobModel.find, jobUpdate: JobModel.updateOne, digestUpdate: MailDigest.updateOne, clientFind: ClientReminderConfig.findOne, env: process.env.MAIL_AUTO_REJECT };
+  saved = { digestFind: MailDigest.find, find: JobModel.find, jobUpdate: JobModel.updateOne, digestUpdate: MailDigest.updateOne, clientFind: ClientReminderConfig.findOne, env: process.env.MAIL_AUTO_REJECT };
   // Every existing test runs with the client switched ON; the toggle tests flip it.
   toggleQueries = [];
   clientToggle = () => ({ _id: "c1" });
@@ -63,6 +63,7 @@ beforeEach(() => {
   };
 });
 afterEach(() => {
+  MailDigest.find = saved.digestFind;
   JobModel.find = saved.find;
   JobModel.updateOne = saved.jobUpdate;
   MailDigest.updateOne = saved.digestUpdate;
@@ -243,4 +244,122 @@ test("verifier: the rejection prompt asks for company and jobTitle; the mileston
   assert.match(rejection, /"jobTitle":/);
   const milestone = v.slice(v.indexOf("const SYSTEM_PROMPT"), v.indexOf("const REJECTION_SYSTEM_PROMPT"));
   assert.equal(/"company":/.test(milestone), false);
+});
+
+// -- per-client backfill when the toggle is switched on ---------------------
+
+const chainOf = (rows, seen = {}) => {
+  const chain = {
+    select: (f) => { seen.select = f; return chain; },
+    sort: (o) => { seen.sort = o; return chain; },
+    limit: (n) => { seen.limit = n; return chain; },
+    lean: async () => rows
+  };
+  return chain;
+};
+
+test("client backfill: applies unclaimed rejections oldest first through the live claim and conditional update", async () => {
+  const seen = {};
+  const d1 = digest({ date: new Date("2026-11-01T10:00:00Z") });
+  const d2 = digest({ date: new Date("2026-11-02T10:00:00Z") }); // same employer, no other card: must not move anything else
+  MailDigest.find = (filter) => { seen.filter = filter; return chainOf([d1, d2], seen); };
+  JobModel.find = () => chainOf([acmeJob(), acmeJob({ jobID: "j2", jobTitle: "Product Designer" })]);
+  const r = await backfillClientAutoReject("Client@Example.com");
+  assert.equal(r.ok, true);
+  assert.deepEqual(seen.filter, unclaimedRejectionFilter("client@example.com"));
+  assert.deepEqual(seen.filter.autoRejectStatus, { $in: ["", null] });
+  assert.deepEqual(seen.sort, { date: 1 });
+  assert.equal(r.counts.considered, 2);
+  assert.equal(r.counts.applied, 1, "first mail moves the Data Analyst card");
+  assert.equal(jobWrites.length, 1);
+  assert.equal(jobWrites[0].filter.currentStatus, "applied by Rajdeep", "status-pinned update");
+  // Every digest was claimed with the "" -> claimed guard before anything else.
+  const claims = digestWrites.filter((w) => w.update.$set?.autoRejectStatus === "claimed");
+  assert.equal(claims.length, 2);
+  for (const c of claims) assert.ok(c.filter.$or, "claim is conditional on an unclaimed digest");
+  // The second mail sees the card it already moved, so it does not fall through to the other card.
+  assert.equal(r.counts.applied + r.counts.ambiguous + r.counts.no_match, 2);
+  assert.notEqual(jobWrites.at(-1).filter.jobID, "j2");
+});
+
+test("client backfill: a digest claimed elsewhere is not applied twice", async () => {
+  claimResult = { modifiedCount: 0 };
+  MailDigest.find = () => chainOf([digest()]);
+  JobModel.find = () => chainOf([acmeJob()]);
+  const r = await backfillClientAutoReject("client@example.com");
+  assert.equal(r.counts.already_handled, 1);
+  assert.equal(jobWrites.length, 0);
+});
+
+test("client backfill: stops when the client is switched off again, and honours the kill switch", async () => {
+  clientToggle = () => null;
+  MailDigest.find = () => chainOf([digest(), digest()]);
+  JobModel.find = () => chainOf([acmeJob()]);
+  const r = await backfillClientAutoReject("client@example.com");
+  assert.equal(r.counts.client_off, 1, "breaks on the first client_off");
+  assert.equal(digestWrites.length, 0);
+  process.env.MAIL_AUTO_REJECT = "off";
+  const r2 = await backfillClientAutoReject("client@example.com");
+  assert.equal(r2.ok, false);
+  assert.equal(r2.counts.considered, 0);
+});
+
+test("client backfill: never throws, and nothing to do is fine", async () => {
+  MailDigest.find = () => { throw new Error("mongo down"); };
+  const r = await backfillClientAutoReject("client@example.com");
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /mongo down/);
+  MailDigest.find = () => chainOf([]);
+  const r2 = await backfillClientAutoReject("client@example.com");
+  assert.deepEqual([r2.ok, r2.counts.considered], [true, 0]);
+  assert.equal((await backfillClientAutoReject("")).ok, false);
+});
+
+test("operations PUT: switching auto-reject on starts the backfill without awaiting it", () => {
+  const ctl = read("../../Controllers/operations/ClientReminders.js");
+  assert.match(ctl, /set\.mailAutoRejectEnabled === true && existing\?\.mailAutoRejectEnabled !== true/);
+  assert.match(ctl, /if \(autoRejectTurnedOn\) startAutoRejectBackfill\(clientEmail\);/);
+  const helper = ctl.slice(ctl.indexOf("function startAutoRejectBackfill"), ctl.indexOf("/** Pull + validate clientEmail"));
+  assert.match(helper, /backfillClientAutoReject\(clientEmail\)/);
+  assert.match(helper, /\.catch\(/, "a failure is logged, never thrown into the request");
+  assert.equal(/await /.test(helper), false);
+  assert.match(ctl, /autoRejectBackfill: autoRejectTurnedOn \? "started" : null/);
+});
+
+test("operations PUT: off -> on answers 200 at once and kicks off the client backfill; on -> on does not", async () => {
+  const { updateClientReminderConfig } = await import("../../Controllers/operations/ClientReminders.js");
+  const savedFOU = ClientReminderConfig.findOneAndUpdate;
+  let stored = { clientEmail: "client@example.com", mailAutoRejectEnabled: false };
+  let finds = 0;
+  ClientReminderConfig.findOne = (filter) => {
+    // Controller reads the existing row (lean directly); the service reads the toggle (select + lean).
+    const chain = { select: () => chain, lean: async () => (filter.mailAutoRejectEnabled ? (stored.mailAutoRejectEnabled ? { _id: "c1" } : null) : { ...stored }) };
+    return chain;
+  };
+  ClientReminderConfig.findOneAndUpdate = (filter, update) => {
+    stored = { ...stored, ...update.$set };
+    return { lean: async () => ({ ...stored }) };
+  };
+  MailDigest.find = () => { finds++; return chainOf([]); };
+  const call = async (body) => {
+    const res = { code: 0, body: null, status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; } };
+    await updateClientReminderConfig({ body: { clientEmail: "client@example.com", ...body } }, res);
+    return res;
+  };
+  try {
+    const r1 = await call({ mailAutoRejectEnabled: true });
+    assert.equal(r1.code, 200);
+    assert.equal(r1.body.data.autoRejectBackfill, "started");
+    assert.equal(r1.body.data.config.mailAutoRejectEnabled, true);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(finds, 1, "backfill looked for the client's unclaimed rejections");
+    const r2 = await call({ mailAutoRejectEnabled: true });
+    assert.equal(r2.body.data.autoRejectBackfill, null, "already on: nothing to catch up");
+    const r3 = await call({ mailAutoRejectEnabled: false });
+    assert.equal(r3.body.data.autoRejectBackfill, null);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(finds, 1);
+  } finally {
+    ClientReminderConfig.findOneAndUpdate = savedFOU;
+  }
 });

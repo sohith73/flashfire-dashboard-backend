@@ -80,6 +80,27 @@ function reminderWorkerEnabled() {
   return Boolean(process.env.RENDER);
 }
 
+/**
+ * Fire-and-forget catch-up after an operator switches mail auto-reject ON.
+ * Rejections that arrived while the client was off were left unclaimed; this
+ * applies them through the live path (same gate, claim and conditional update).
+ * Imported lazily for the same load-independence reason as the worker above.
+ * Never throws into the request: every failure ends in a log line.
+ */
+function startAutoRejectBackfill(clientEmail) {
+  import("../../src/services/mailAutoReject.js")
+    .then(({ backfillClientAutoReject }) => backfillClientAutoReject(clientEmail))
+    .then((r) => {
+      const c = r.counts || {};
+      console.log(
+        `${LOG_PREFIX} auto-reject backfill for ${clientEmail}: ${r.ok ? "done" : `stopped (${r.reason})`}; ` +
+          `considered ${c.considered || 0}, applied ${c.applied || 0}, ambiguous ${c.ambiguous || 0}, ` +
+          `no_match ${c.no_match || 0}, skipped ${c.skipped || 0}, already_handled ${c.already_handled || 0}, error ${c.error || 0}`
+      );
+    })
+    .catch((err) => console.error(`${LOG_PREFIX} auto-reject backfill crashed:`, err?.stack || err));
+}
+
 /** Pull + validate clientEmail. Returns "" and answers 400 when unusable. */
 function readClientEmail(req, res) {
   const raw = String(req?.body?.clientEmail || "").trim().toLowerCase();
@@ -295,7 +316,15 @@ export const updateClientReminderConfig = async (req, res) => {
     const merged = mergeWithDefaults(saved);
     merged.clientEmail = clientEmail;
 
-    return res.status(200).json({ success: true, data: { config: merged } });
+    // Switched from off (or never set) to on: catch up on the rejections that
+    // arrived meanwhile. Not awaited; the save has already succeeded.
+    const autoRejectTurnedOn = set.mailAutoRejectEnabled === true && existing?.mailAutoRejectEnabled !== true;
+    if (autoRejectTurnedOn) startAutoRejectBackfill(clientEmail);
+
+    return res.status(200).json({
+      success: true,
+      data: { config: merged, autoRejectBackfill: autoRejectTurnedOn ? "started" : null }
+    });
   } catch (err) {
     return fail(res, err, "updateClientReminderConfig", "Failed to save reminder settings");
   }

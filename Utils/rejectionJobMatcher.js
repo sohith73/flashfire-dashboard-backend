@@ -20,7 +20,8 @@
 //           domain / careers URL carries it (careers.acme.com, jobs.lever.co/acme).
 //   WEAK    the company's words merely appear in the subject, sender or summary,
 //           or the mail names a longer / shorter relative ("Cape Analytics" vs
-//           "Cape"). Weak evidence is only accepted together with the role.
+//           "Cape"), or a company of the same group ("DHL Group" vs "DHL Express
+//           Germany"). Weak evidence is only accepted together with the role.
 //
 // ATS hosts (greenhouse, workday, ashby ...) are never company evidence on
 // their own: every client's mail comes from them.
@@ -78,7 +79,9 @@ function plain(s) {
 
 const LEGAL_SUFFIXES = new Set([
   "inc", "incorporated", "llc", "llp", "lp", "ltd", "limited", "gmbh", "plc", "corp", "corporation",
-  "co", "company", "ag", "sa", "nv", "bv", "pty", "pvt", "private", "lc"
+  "co", "company", "ag", "sa", "nv", "bv", "pty", "pvt", "private", "lc",
+  // German forms: SE, KG, KGaA, gGmbH, mbH ("Gesellschaft mbH"), UG (haftungsbeschraenkt), e.V.
+  "se", "kg", "kgaa", "ggmbh", "mbh", "ug", "haftungsbeschrankt", "ev"
 ]);
 const COMPANY_NOISE = new Set(["the"]);
 const TEAM_WORDS = new Set([
@@ -88,9 +91,20 @@ const TEAM_WORDS = new Set([
 
 /** Company name -> comparable token list ("The Acme Corp., Inc." -> ["acme"]). */
 export function companyTokens(name) {
-  const toks = plain(name).split(" ").filter(Boolean);
+  // "e.V." would otherwise split into "e" and "v".
+  const toks = plain(decodeEntities(name).replace(/\be\.\s?v\.?(?=\s|$|[,)])/gi, "ev")).split(" ").filter(Boolean);
   const out = toks.filter((t) => !COMPANY_NOISE.has(t));
-  while (out.length > 1 && LEGAL_SUFFIXES.has(out[out.length - 1])) out.pop();
+  // "GmbH & Co. KG" normalises to "gmbh and co kg": an "and" that only joins
+  // legal suffixes goes too, so the whole tail pops. A leading "and" inside the
+  // name ("Hearth and Home") is never reached because a real word sits after it.
+  let popped = false;
+  while (out.length > 1) {
+    const last = out[out.length - 1];
+    if (LEGAL_SUFFIXES.has(last) || (popped && last === "and")) {
+      out.pop();
+      popped = true;
+    } else break;
+  }
   return out;
 }
 
@@ -106,7 +120,11 @@ const ABBREVIATIONS = {
 const TITLE_STOP = new Set([
   "a", "an", "and", "or", "of", "the", "for", "in", "at", "to", "with", "on", "as", "by",
   "remote", "hybrid", "onsite", "fulltime", "full", "time", "parttime", "part", "contract", "usa", "us", "united", "states",
-  "opening", "opportunity", "position", "role", "job", "new", "grad", "level"
+  "opening", "opportunity", "position", "role", "job", "new", "grad", "level",
+  // German filler words ("fur" is "fuer" after accents are stripped).
+  "mit", "im", "fur", "fuer", "und", "bei", "der", "die", "das", "den", "dem", "des", "zur", "zum", "von", "ein", "eine", "als",
+  // Gender markers when they are not in parentheses: "m/w/d", "w/m/div.", "f/m/x", "gn".
+  "m", "w", "d", "f", "x", "gn", "div", "divers", "diverse"
 ]);
 const SENIORITY = new Set(["senior", "junior", "intern", "internship", "lead", "staff", "principal", "head", "director", "manager", "vp", "associate", "graduate", "entry", "chief"]);
 
@@ -279,9 +297,24 @@ function cleanCompany(s) {
   return c;
 }
 
-/** Strip "Hiring Team" style tails from a sender display name. */
+/**
+ * German senders put the company after "von": "Hiring-Team von SAP", "Recruiting-Team
+ * von Acme", "Anna Schmidt von Acme". A lowercase word after "von" ("Ursula von der
+ * Leyen") means a surname particle, not a company, so that is left alone.
+ */
+const GERMAN_TEAM_OF = /^(?:(?:das|dein|ihr)\s+)?(?:[\p{L}]+-)?(?:team|recruiting|hiring|personalabteilung|personal|hr)(?:-team)?\s+(?:von|der|bei)\s+(.+)$/iu;
+const NAME_OF = /^\p{Lu}[\p{L}.'-]*(?:\s+\p{Lu}[\p{L}.'-]*){0,2}\s+von\s+(\p{Lu}.*)$/u;
+
+/** Strip "Hiring Team" style tails (and German "Hiring-Team von" heads) from a sender display name. */
 function senderCompanyFromDisplay(display) {
-  const toks = String(decodeEntities(display) || "").trim().split(/\s+/).filter(Boolean);
+  let shown = String(decodeEntities(display) || "").replace(/\s+/g, " ").trim();
+  const team = shown.match(GERMAN_TEAM_OF);
+  if (team) shown = team[1];
+  else {
+    const person = shown.match(NAME_OF);
+    if (person) shown = person[1];
+  }
+  const toks = shown.split(/\s+/).filter(Boolean);
   while (toks.length && TEAM_WORDS.has(plain(toks[toks.length - 1]))) toks.pop();
   // "Acme Careers Team" style leaves just the name; a bare "Recruiting" leaves nothing.
   const name = toks.join(" ").replace(/[,\s]+$/, "");
@@ -391,6 +424,30 @@ function tokensPrefix(a, b) {
   return s.length < l.length && s.every((t, i) => t === l[i]);
 }
 
+/**
+ * First words that many unrelated employers share, so a shared first word says
+ * nothing about a common parent ("Deutsche Bank" vs "Deutsche Bahn").
+ */
+const GROUP_GENERIC = new Set([
+  "deutsche", "deutscher", "deutsches", "german", "germany", "american", "british", "european", "euro", "swiss", "austrian",
+  "international", "global", "general", "national", "united", "first", "new", "royal", "city", "stadt", "landeshauptstadt",
+  "bank", "universitat", "university", "universitaet", "hochschule", "technische", "technical", "institut", "institute",
+  "fraunhofer", "max", "helmholtz", "leibniz", "klinikum", "klinik", "st", "saint", "san", "dr", "and", "group", "gruppe",
+  "my", "digital", "smart", "data", "tech", "solutions", "services", "consulting", "medical", "health", "energy", "capital"
+]);
+
+/**
+ * Same corporate group: the mail names a subsidiary or the parent of the card's
+ * company ("DHL Group" vs "DHL Express Germany", "Bosch Thermotechnik" vs "Bosch
+ * Group"). Only the first, distinctive word has to agree. This is WEAK evidence,
+ * so it needs a near-identical role too: "ALDI SUD" vs an "ALDI Nord" card with a
+ * different role stays unmatched.
+ */
+function sameGroup(a, b) {
+  const head = a[0];
+  return head === b[0] && head.length >= 3 && !/^\d+$/.test(head) && !GROUP_GENERIC.has(head);
+}
+
 function containsRun(haystack, needle) {
   if (!needle.length || needle.length > haystack.length) return false;
   outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
@@ -406,15 +463,18 @@ function containsRun(haystack, needle) {
  */
 export function companyEvidence(jobCompany, facts) {
   const jt = companyTokens(jobCompany);
-  if (!jt.length || (jt.length === 1 && jt[0] === "unknown")) return { level: 0, why: "" };
+  if (!jt.length || (jt.length === 1 && jt[0] === "unknown")) return { level: 0, why: "", group: false };
   const compact = jt.join("");
   const shortName = compact.length <= 3;
   let level = 0;
   let why = "";
-  const bump = (l, w) => {
+  // True while the only evidence is "same corporate group" (see below).
+  let group = false;
+  const bump = (l, w, g = false) => {
     if (l > level) {
       level = l;
       why = w;
+      group = g;
     }
   };
 
@@ -424,11 +484,12 @@ export function companyEvidence(jobCompany, facts) {
     if (!ct.length) continue;
     if (tokensEqual(ct, jt)) bump(STRONG, `company "${c.name}" (${c.source})`);
     else if (tokensPrefix(ct, jt)) bump(WEAK, `partial company "${c.name}" (${c.source})`);
+    else if (sameGroup(ct, jt)) bump(WEAK, `same group "${c.name}" (${c.source})`, true);
     else if (c.source === "verifier") conflict = true;
   }
   // The verifier read the whole mail. If it named a different company, the
   // sender domain and loose text hits below are not allowed to overrule it.
-  if (conflict && level === 0) return { level: 0, why: "verifier names a different company" };
+  if (conflict && level === 0) return { level: 0, why: "verifier names a different company", group: false };
 
   if (!shortName) {
     for (const label of facts.domainLabels) {
@@ -450,7 +511,7 @@ export function companyEvidence(jobCompany, facts) {
       }
     }
   }
-  return { level, why };
+  return { level, why, group };
 }
 
 // ---------------------------------------------------------------------------
@@ -479,6 +540,48 @@ export function isEligibleCandidate(job, mailDateMs) {
 // ---------------------------------------------------------------------------
 // The matcher
 // ---------------------------------------------------------------------------
+
+/** JobModel stores at most this many characters of a title. */
+const TITLE_CAP = 50;
+
+/**
+ * A title stored at the cap usually ends in half a word: "Projektmanager
+ * Technisches Facility Management (Me". Score it without that fragment, but only
+ * when the mail backs up the cut: either the mail's word right after the card's
+ * last whole word extends the fragment ("Data-drive" / "Data-driven"), or the
+ * mail's title ends on that same last whole word. Without the guard a card cut at
+ * a short common stem picks up roles it never named. Returns 0 when not applicable.
+ */
+function truncatedTitleScore(jobTitle, mailTitle) {
+  const raw = decodeEntities(jobTitle);
+  const cut = raw.match(/[\p{L}\p{N}]+[^\p{L}\p{N}]*$/u);
+  if (!cut) return 0;
+  const frag = plain(cut[0]).split(" ")[0] || "";
+  const kept = raw.slice(0, cut.index);
+  const keptRaw = plain(kept).split(" ").filter(Boolean);
+  const keptTokens = titleTokens(kept);
+  if (!frag || !keptRaw.length || !keptTokens.length) return 0;
+  const lastWhole = keptRaw[keptRaw.length - 1];
+
+  // Mail words with their offsets, so the mail can be cut at the same place.
+  const mail = decodeEntities(mailTitle);
+  const words = [];
+  for (const m of mail.matchAll(/[\p{L}\p{N}]+/gu)) {
+    for (const tok of plain(m[0]).split(" ").filter(Boolean)) words.push({ tok, at: m.index });
+  }
+  let score = 0;
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i];
+    if (words[i - 1].tok === lastWhole && w.tok.length > frag.length && w.tok.startsWith(frag)) {
+      score = Math.max(score, titleSimilarity(kept, mail.slice(0, w.at)));
+    }
+  }
+  const mailTokens = titleTokens(mail);
+  if (mailTokens.length && mailTokens[mailTokens.length - 1] === keptTokens[keptTokens.length - 1]) {
+    score = Math.max(score, titleSimilarity(kept, mail));
+  }
+  return score;
+}
 
 const summarise = (c) => ({
   jobID: c.job.jobID,
@@ -519,7 +622,9 @@ export function matchRejectionToJob(mail, jobs) {
     if (classifyStatus(j?.currentStatus) !== "rejected") continue;
     const ts = parseLocaleDateMs(j?.updatedAt);
     if (Number.isFinite(dateMs) && ts != null && (ts < dateMs - RECENT_REJECT_MS || ts > dateMs + RECENT_REJECT_MS)) continue;
-    if (companyEvidence(j.companyName, facts).level > 0) blockers.push(j);
+    // A sister company's recent rejection is not a reason to doubt this one.
+    const bev = companyEvidence(j.companyName, facts);
+    if (bev.level > 0 && !bev.group) blockers.push(j);
   }
 
   const mailTitleTokens = facts.jobTitle ? titleTokens(facts.jobTitle) : [];
@@ -530,12 +635,13 @@ export function matchRejectionToJob(mail, jobs) {
     const ev = companyEvidence(job.companyName, facts);
     if (ev.level === 0) continue;
     const jt = titleTokens(job.jobTitle);
-    const c = { job, level: ev.level, why: ev.why, jobTokens: jt, roleScore: null, inText: false };
+    const c = { job, level: ev.level, why: ev.why, group: ev.group, jobTokens: jt, roleScore: null, inText: false };
     if (mailTitleTokens.length) {
       c.roleScore = titleSimilarity(job.jobTitle, facts.jobTitle);
       // JobModel.jobTitle is capped at 50 chars, so a long posting title is stored cut off.
       const len = String(job.jobTitle || "").length;
       if (len >= 48) c.roleScore = Math.max(c.roleScore, titleSimilarity(job.jobTitle, facts.jobTitle.slice(0, len)));
+      if (len >= TITLE_CAP) c.roleScore = Math.max(c.roleScore, truncatedTitleScore(job.jobTitle, facts.jobTitle));
     }
     else c.inText = titleFullyInText(jt, textTokens);
     cands.push(c);
@@ -544,7 +650,10 @@ export function matchRejectionToJob(mail, jobs) {
 
   // Mail names a role: it must agree with the job.
   if (mailTitleTokens.length) {
-    const ok = cands.filter((c) => c.roleScore >= (c.level === STRONG ? ROLE_MIN_STRONG : ROLE_MIN_WEAK));
+    let ok = cands.filter((c) => c.roleScore >= (c.level === STRONG ? ROLE_MIN_STRONG : ROLE_MIN_WEAK));
+    // A card at the very company the mail names outranks one at a sister
+    // company with the same role; the sister card only counts when it is alone.
+    if (ok.some((c) => !c.group)) ok = ok.filter((c) => !c.group);
     if (!ok.length) return verdict(MATCH_STATUS.NO_MATCH, `role "${facts.jobTitle}" does not match the company's jobs`, null, cands);
     if (ok.length === 1) {
       return verdict(MATCH_STATUS.MATCHED, `${ok[0].why}; role "${facts.jobTitle}" ~ "${ok[0].job.jobTitle}" (${ok[0].roleScore.toFixed(2)})`, ok[0], cands);
@@ -556,12 +665,14 @@ export function matchRejectionToJob(mail, jobs) {
     return verdict(MATCH_STATUS.AMBIGUOUS, "several jobs at the company fit the role equally", null, cands);
   }
 
-  // Mail names no role.
+  // Mail names no role. A sister-company card is never enough without a role.
+  const named = cands.filter((c) => !c.group);
+  if (!named.length) return verdict(MATCH_STATUS.NO_MATCH, "only a related company's jobs and the mail names no role", null, cands);
   if (blockers.length) {
     return verdict(MATCH_STATUS.AMBIGUOUS, `another job at this company was rejected within 7 days ("${blockers[0].jobTitle}"); the mail names no role`, null, cands);
   }
-  const strong = cands.filter((c) => c.level === STRONG);
-  const pool = strong.length ? strong : cands;
+  const strong = named.filter((c) => c.level === STRONG);
+  const pool = strong.length ? strong : named;
   if (strong.length === 1) {
     return verdict(MATCH_STATUS.MATCHED, `${strong[0].why}; the client has one live job at this company`, strong[0], cands);
   }
