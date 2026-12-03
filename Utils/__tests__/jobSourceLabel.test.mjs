@@ -74,9 +74,46 @@ test('the useful-mail line shows Job and Source when a card matched, and says so
   }
   assert.equal(sent[0].url, 'https://discord.example.test/webhook');
   const f1 = Object.fromEntries(sent[0].body.embeds[0].fields.map((f) => [f.name, f.value]));
-  assert.equal(f1.Job, 'Data Analyst at Acme');
-  assert.equal(f1.Source, 'Seek (added by Sonali)');
+  assert.equal(f1.Company, 'Acme');
+  assert.equal(f1.Role, 'Data Analyst');
+  assert.equal(f1['Job source'], 'Seek (added by Sonali)');
   const f2 = Object.fromEntries(sent[1].body.embeds[0].fields.map((f) => [f.name, f.value]));
-  assert.equal(f2.Job, undefined);
-  assert.equal(f2.Source, 'Unknown (no matching job card)');
+  assert.equal(f2.Company, undefined);
+  assert.equal(f2['Job source'], 'No matching job card on the board');
+});
+
+// The card reads as a sentence, and an unverified mail asks a human to check
+// instead of posing as a normal update.
+test('the hiring-update card is plain English and flags unverified mail', async () => {
+  const { buildUsefulMailEmbed } = await import('../discordMailNotify.js');
+  const ok = buildUsefulMailEmbed({
+    clientName: 'Jane Doe', category: 'interview', subject: 'Next steps', from: 'Acme Talent <no-reply@myworkday.com>',
+    company: 'Acme Corp', role: 'Data Analyst', receivedAt: new Date(),
+  });
+  assert.equal(ok.title, '🎉 Interview · Jane Doe');
+  assert.match(ok.description, /^\*\*Jane Doe\*\* got an interview invite from \*\*Acme Corp\*\* for \*\*Data Analyst\*\*\.\n> Next steps$/);
+  const f = Object.fromEntries(ok.fields.map((x) => [x.name, x.value]));
+  assert.equal(f.From, 'Acme Talent (no-reply@myworkday.com)');
+  assert.equal(f.Company, 'Acme Corp');
+
+  for (const a of [{ category: 'assessment', unverified: true }, { category: 'assessment (unverified — check manually)' }]) {
+    const e = buildUsefulMailEmbed({ clientName: 'Jane Doe', subject: 'Test link', ...a });
+    assert.equal(e.title, '⚠️ Please check · Jane Doe');
+    assert.equal(e.color, 0xf59e0b);
+    assert.match(e.description, /could not confirm it/);
+  }
+});
+
+test('the 5 AM report header says what happened in a sentence', async () => {
+  const { buildDailySummaryHeader } = await import('../discordMailNotify.js');
+  const now = new Date('2026-12-02T23:30:00Z'); // 5 AM IST on 3 Dec
+  const e = buildDailySummaryHeader({ scannedClients: 61, connectedMailboxes: 44, notConnected: 17, totalMails: 2290, usefulMails: 4 }, now);
+  assert.equal(e.title, '📊 Daily mail report · Thu 3 Dec');
+  assert.match(e.description, /^4 hiring updates \(interview, assessment or offer\) arrived/);
+  const f = Object.fromEntries(e.fields.map((x) => [x.name, x.value]));
+  assert.equal(f['Inboxes connected'], '44 of 61 active clients');
+  assert.match(f['Needs attention'], /^17 active clients have no inbox connected/);
+  const quiet = buildDailySummaryHeader({ scannedClients: 2, connectedMailboxes: 2, notConnected: 0, usefulMails: 0 }, now);
+  assert.match(quiet.description, /^No interviews/);
+  assert.equal(quiet.fields.some((x) => x.name === 'Needs attention'), false);
 });

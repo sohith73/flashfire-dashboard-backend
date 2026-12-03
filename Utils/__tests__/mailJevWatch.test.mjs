@@ -14,7 +14,7 @@ import {
   buildJevWatchEmbed,
   triageEngine,
 } from '../../src/services/mailJevWatch.js';
-import { jevWatchWebhook } from '../discordMailNotify.js';
+import { jevWatchWebhook, mailNotifyWebhook } from '../discordMailNotify.js';
 import {
   judgeDigest,
   isFinding,
@@ -91,25 +91,28 @@ test('totals count Jev reads, finds, skips, fallbacks, errors and actions', () =
   assert.deepEqual(t, { mails: 6, jev: 2, found: 1, fallback: 1, skipped: 1, errors: 1, alerted: 1, autoRejected: 1 });
 });
 
-test('embed lists every mail with Jev pick, score and outcome', () => {
+test('card says in plain words what the AI read and what we did', () => {
   const e = buildJevWatchEmbed({
     client: { name: 'Rijul Jain', email: 'rijul@example.com' },
     mailbox: 'rijul@example.com',
-    rows: [jevFound, jevNone, skipped, fallback, failed, rejected],
+    rows: [jevNone, skipped, fallback, failed, rejected, jevFound],
     now: new Date('2026-11-25T10:00:00Z'),
   });
-  assert.equal(e.title, '🔎 Jev watch: Rijul Jain');
-  assert.match(e.description, /Interview invitation: Product Manager at Acme/);
-  assert.match(e.description, /Jev: \*\*interview\*\* 0\.93/);
-  assert.match(e.description, /→ \*\*interview\*\*/); // regex said other, final is interview
-  assert.match(e.description, /verified real · client alerted/);
-  assert.match(e.description, /Jev: \*\*none\*\* 0\.88/);
-  assert.match(e.description, /skipped \(marketing-sender\)/);
-  assert.match(e.description, /fallback model \(Jev failed\)/);
-  assert.match(e.description, /AI failed: Jev timeout/);
-  assert.match(e.description, /card moved to Rejected/);
+  assert.equal(e.title, '📥 Inbox check · Rijul Jain · 6 new emails');
+  const [head, blank, first] = e.description.split('\n');
+  assert.equal(head, 'The AI read 3 emails and found 1 hiring update, emailed Rijul Jain about 1, moved 1 job card to Rejected. 1 promotion skipped. ⚠️ 1 email could not be checked, please read it.');
+  assert.equal(blank, '');
+  // Acted-on and needs-a-look rows come first.
+  assert.match(first, /^🎉 \*\*AI: Interview \(93% sure\)\*\* · Interview invitation: Product Manager at Acme/);
+  assert.match(e.description, /↳ second check agreed, emailed the client/);
+  assert.match(e.description, /❌ \*\*Rejection \(keyword match\)\*\*.*\n↳ second check agreed, moved the job card to Rejected/);
+  assert.match(e.description, /⚠️ \*\*Could not be checked, please read it\*\* · Hello/);
+  assert.match(e.description, /⚪ \*\*AI: Not a hiring update \(88% sure\)\*\* · Thanks for applying/);
+  assert.match(e.description, /🏷️ \*\*Promotion, not read\*\*/);
+  assert.match(e.description, /AI: Not a hiring update, backup AI/);
+  for (const jargon of [/regex/i, /\bJev\b/, /verifier/i, /fallback/i, /0\.93/]) assert.doesNotMatch(e.description, jargon);
   assert.equal(e.color, 0x22c55e);
-  assert.equal(e.fields.find((f) => f.name === 'Read by Jev').value, '2');
+  assert.equal(e.footer.text, 'Flashfire · Inbox check');
   assert.equal(e.timestamp, '2026-11-25T10:00:00.000Z');
 });
 
@@ -123,12 +126,13 @@ test('embed stays inside Discord limits and escapes markdown', () => {
   assert.match(e.description, /…and \d+ more$/);
   assert.ok(!e.description.includes('**bold**'));
   assert.match(e.description, /\\\*\\\*bold\\\*\\\*/);
-  assert.equal(e.title, '🔎 Jev watch: m@x.com');
+  assert.equal(e.title, '📥 Inbox check · m@x.com · 200 new emails');
 });
 
-test('quiet poll is grey, failures are orange', () => {
+test('quiet check is grey, failures are amber', () => {
   assert.equal(buildJevWatchEmbed({ rows: [jevNone, skipped] }).color, 0x64748b);
-  assert.equal(buildJevWatchEmbed({ rows: [jevNone, failed] }).color, 0xf97316);
+  assert.equal(buildJevWatchEmbed({ rows: [jevNone, failed] }).color, 0xf59e0b);
+  assert.match(buildJevWatchEmbed({ rows: [jevNone] }).description, /^The AI read 1 email\. Nothing needs action\./);
 });
 
 test('isJevWatchOn reads the strict per-client toggle and fails closed', async (t) => {
@@ -158,7 +162,9 @@ test('config API exposes jevWatchEnabled, off unless exactly true', () => {
 
 test('webhook: MAIL_JEV_WATCH_WEBHOOK overrides the mail channel', () => {
   assert.equal(jevWatchWebhook({ MAIL_JEV_WATCH_WEBHOOK: 'https://discord.test/hook' }), 'https://discord.test/hook');
-  assert.match(jevWatchWebhook({}), /^https:\/\/discord\.com\/api\/webhooks\//);
+  assert.equal(jevWatchWebhook({}), mailNotifyWebhook());
+  const src = fs.readFileSync(new URL('../discordMailNotify.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /discord\.com\/api\/webhooks\/\d/, 'no webhook token in the code');
 });
 
 test('poll worker builds a row per saved digest and posts once after the loop', () => {
@@ -223,14 +229,15 @@ test('backfill messages: summary first, findings packed, Discord limits kept', (
   const msgs = buildBackfillMessages({ client: { name: 'Rijul Jain' }, clientEmail: 'r@x.com', results, requestedBy: 'Sohith' });
   assert.equal(msgs.length, 1);
   const [summary, findings] = msgs[0];
-  assert.equal(summary.title, '🔎 Jev on previous mails: Rijul Jain');
-  assert.match(summary.description, /re-read 3 stored mails \(2026-11-10 to 2026-11-12\)/);
-  assert.match(summary.description, /Read-only/);
-  assert.match(summary.footer.text, /run by Sohith/);
-  assert.equal(summary.fields.find((f) => f.name === 'Jev found').value, '1');
-  assert.equal(summary.fields.find((f) => f.name === 'Agrees').value, '1');
-  assert.match(findings.description, /🟢 Interview with Acme/);
-  assert.match(findings.description, /recorded: \*\*other\*\* · Jev: \*\*interview\*\* 0\.95/);
+  assert.equal(summary.title, '🔁 Past email review · Rijul Jain');
+  assert.match(summary.description, /re-checked Rijul Jain's last 3 emails \(10 Nov to 12 Nov\)\. Nothing was changed and nobody was emailed\./);
+  assert.match(summary.description, /\*\*1 need a human look\*\*/);
+  assert.match(summary.footer.text, /requested by Sohith/);
+  assert.equal(summary.fields.find((f) => f.name === 'Need a look').value, '1');
+  assert.equal(summary.fields.find((f) => f.name === 'Look right').value, '1');
+  assert.match(findings.description, /^🟢 \*\*Possible missed interview\*\* · Interview with Acme · hr@acme\.com · 10 Nov\n↳ we filed it as nothing$/);
+  const flagged = buildBackfillMessages({ clientEmail: 'r@x.com', results: [{ kind: 'ran', engine: 'jev', recorded: 'interview', category: 'none', found: false, subject: 'Thank you for applying', from: 'hr@b.com', date: '2026-11-12T00:00:00Z' }] });
+  assert.match(flagged[0][1].description, /🟡 \*\*Maybe not a real interview\*\*/);
 
   const many = Array.from({ length: 2000 }, (_, i) => ({ kind: 'error', why: 'x'.repeat(100), subject: `s${i} ${'y'.repeat(80)}`, from: 'a@b.com', date: '2026-11-01' }));
   const big = buildBackfillMessages({ clientEmail: 'r@x.com', results: many });

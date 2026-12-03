@@ -80,36 +80,61 @@ const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 /** Jev's own reason is "jev: interview (0.93)"; keep just the score. */
 function score(reason) {
   const m = /\(([\d.]+)\)/.exec(reason || "");
-  return m ? m[1] : "";
+  return m ? Number(m[1]) : null;
 }
 
+// Plain names for the pipeline's categories, so ops never reads "regex" or
+// "rulesCategory". Unknown ones fall back to the raw word without underscores.
+const CATEGORY_TEXT = {
+  interview: { icon: "🎉", label: "Interview" },
+  assessment: { icon: "📝", label: "Assessment" },
+  offer: { icon: "🏆", label: "Offer" },
+  rejection: { icon: "❌", label: "Rejection" },
+  recruiter: { icon: "💬", label: "Recruiter message" },
+  application: { icon: "📨", label: "Application confirmation" },
+  job_application: { icon: "📨", label: "Application confirmation" },
+  job_alert: { icon: "🔔", label: "Job alert" },
+  newsletter: { icon: "📰", label: "Newsletter" }
+};
+const NOTHING = { icon: "⚪", label: "Not a hiring update" };
+
+function categoryText(cat) {
+  const c = String(cat || "").toLowerCase();
+  if (!c || c === "none" || c === "other") return NOTHING;
+  return CATEGORY_TEXT[c] || { icon: "📄", label: c.replace(/_/g, " ").replace(/^./, (x) => x.toUpperCase()) };
+}
+
+// What the checks decided, in words: "AI: Interview (93% sure)".
 function triageText(t) {
   switch (t.kind) {
     case "skipped":
-      return { icon: "⏭️", text: `skipped (${md(t.why)})` };
+      return { icon: "🏷️", text: "Promotion, not read", action: false };
     case "error":
-      return { icon: "🔴", text: `AI failed: ${md(clip(t.why, 80))}` };
-    case "rules":
-      return { icon: "📏", text: `regex flagged ${md(t.why)}, no AI read needed` };
+      return { icon: "⚠️", text: "Could not be checked, please read it", action: true };
+    case "rules": {
+      const c = categoryText(t.why);
+      return { icon: c.icon, text: `${c.label} (keyword match)`, action: c !== NOTHING };
+    }
     default: {
-      const who = t.engine === ENGINE_JEV ? "Jev" : "fallback model (Jev failed)";
+      const c = categoryText(t.found ? t.category : "none");
       const s = score(t.reason);
-      const pick = `${who}: **${md(t.category)}**${s ? ` ${s}` : ""}`;
-      if (t.engine !== ENGINE_JEV) return { icon: "🟠", text: pick };
-      return { icon: t.found ? "🟢" : "⚪", text: pick };
+      const sure = s != null ? ` (${Math.round(s * 100)}% sure)` : "";
+      const backup = t.engine === ENGINE_JEV ? "" : ", backup AI";
+      return { icon: c.icon, text: `AI: ${c.label}${sure}${backup}`, action: t.found === true };
     }
   }
 }
 
+// What we then did about it.
 function outcomeText(r) {
   const parts = [];
-  if (r.verifyGenuine === true) parts.push("verified real");
-  else if (r.verifyGenuine === false) parts.push("verifier said no");
-  if (r.rerouted) parts.push(`rerouted ${md(r.rerouted)}`);
-  if (r.clientNotify === "sent") parts.push("client alerted");
-  if (r.autoReject === "applied") parts.push("card moved to Rejected");
-  else if (r.autoReject && !["skipped", "client_off"].includes(r.autoReject)) parts.push(`auto-reject: ${md(r.autoReject)}`);
-  return parts.join(" · ");
+  if (r.verifyGenuine === true) parts.push("second check agreed");
+  else if (r.verifyGenuine === false) parts.push("second check said no, ignored");
+  if (r.clientNotify === "sent") parts.push("emailed the client");
+  if (r.autoReject === "applied") parts.push("moved the job card to Rejected");
+  else if (r.autoReject === "no_match") parts.push("no matching job card to move");
+  else if (r.autoReject === "ambiguous") parts.push("several job cards match, please move it by hand");
+  return parts.join(", ");
 }
 
 /** Counts for the card's fields. */
@@ -129,41 +154,55 @@ export function jevWatchTotals(rows) {
   return t;
 }
 
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** The headline: what happened in this check, in one or two sentences. */
+function headline(tot, who) {
+  const bits = [];
+  if (tot.found) bits.push(`found ${plural(tot.found, "hiring update")}`);
+  if (tot.alerted) bits.push(`emailed ${who} about ${tot.alerted}`);
+  if (tot.autoRejected) bits.push(`moved ${plural(tot.autoRejected, "job card")} to Rejected`);
+  const read = tot.jev + tot.fallback;
+  const lead = read ? `The AI read ${plural(read, "email")}` : "Nothing needed the AI";
+  let out = bits.length ? `${lead} and ${bits.join(", ")}.` : `${lead}. Nothing needs action.`;
+  if (tot.skipped) out += ` ${plural(tot.skipped, "promotion")} skipped.`;
+  if (tot.errors) out += ` ⚠️ ${plural(tot.errors, "email")} could not be checked, please read ${tot.errors === 1 ? "it" : "them"}.`;
+  return out;
+}
+
 /** The Discord embed for one poll of one watched mailbox. */
 export function buildJevWatchEmbed({ client = {}, mailbox = "", rows = [], now = new Date() }) {
-  const lines = [];
-  let used = 0;
+  const tot = jevWatchTotals(rows);
+  const who = client.name || client.email || mailbox || "Client";
+  // Hiring updates and things we acted on first, then mails that need a
+  // human, then the rest.
+  const rank = ({ r, t, out }) => {
+    if (r.clientNotify === "sent" || (r.triage.kind === "ran" && r.triage.found)) return 3;
+    if (t.action || out) return 2;
+    return r.triage.kind === "error" ? 1 : 0;
+  };
+  const decorated = rows.map((r) => ({ r, t: triageText(r.triage), out: outcomeText(r) }));
+  decorated.sort((x, y) => rank(y) - rank(x));
+
+  const lines = [md(headline(tot, who)), ""];
+  let used = lines[0].length + 2;
   let shown = 0;
-  for (const r of rows) {
-    const t = triageText(r.triage);
-    const out = outcomeText(r);
-    const final = r.finalCategory && r.finalCategory !== r.rulesCategory ? ` → **${md(r.finalCategory)}**` : "";
-    const line =
-      `${t.icon} ${md(clip(r.subject, SUBJECT_MAX))}\n` +
-      `↳ ${md(r.from) || "unknown sender"} · regex: ${md(r.rulesCategory) || "-"} · ${t.text}${final}${out ? ` · ${out}` : ""}`;
-    if (used + line.length + 2 > DESCRIPTION_BUDGET) break;
+  for (const { r, t, out } of decorated) {
+    const sender = md(r.from) || "unknown sender";
+    const line = `${t.icon} **${md(t.text)}** · ${md(clip(r.subject, SUBJECT_MAX))} · ${sender}${out ? `\n↳ ${md(out)}` : ""}`;
+    if (used + line.length + 1 > DESCRIPTION_BUDGET) break;
     lines.push(line);
-    used += line.length + 2;
+    used += line.length + 1;
     shown++;
   }
   if (shown < rows.length) lines.push(`…and ${rows.length - shown} more`);
 
-  const tot = jevWatchTotals(rows);
-  const who = client.name || client.email || mailbox || "Client";
   return {
-    title: clip(`🔎 Jev watch: ${who}`, 250),
-    color: tot.found || tot.alerted || tot.autoRejected ? 0x22c55e : tot.errors || tot.fallback ? 0xf97316 : 0x64748b,
-    description: lines.join("\n\n") || "No new mail.",
-    fields: [
-      { name: "Mailbox", value: md(mailbox) || "-", inline: false },
-      { name: "New mails", value: String(tot.mails), inline: true },
-      { name: "Read by Jev", value: String(tot.jev), inline: true },
-      { name: "Jev found", value: String(tot.found), inline: true },
-      { name: "Skipped (promo)", value: String(tot.skipped), inline: true },
-      { name: "Fallback / errors", value: `${tot.fallback} / ${tot.errors}`, inline: true },
-      { name: "Alerted / auto-rejected", value: `${tot.alerted} / ${tot.autoRejected}`, inline: true }
-    ],
-    footer: { text: "FlashFire • Jev watch • ⏭️ skipped 📏 regex 🟢 Jev found ⚪ Jev: nothing 🟠 fallback 🔴 failed" },
+    title: clip(`📥 Inbox check · ${who} · ${plural(tot.mails, "new email")}`, 250),
+    color: tot.found || tot.alerted || tot.autoRejected ? 0x22c55e : tot.errors ? 0xf59e0b : 0x64748b,
+    description: lines.join("\n"),
+    fields: [{ name: "Mailbox", value: md(mailbox) || "-", inline: false }],
+    footer: { text: "Flashfire · Inbox check" },
     timestamp: new Date(now).toISOString()
   };
 }

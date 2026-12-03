@@ -161,7 +161,6 @@ export async function sendDailySummary() {
     totalMails,
     usefulMails: usefulInWindow,
     windowHours: SUMMARY_WINDOW_HOURS,
-    dateLabel: new Date().toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata" })
   }, { extraEmbeds: [buildClientMailEmbed(clientMail, { error: clientMailError }), await mailAiCostEmbed()] });
 
   // Then one message per useful mail.
@@ -173,8 +172,10 @@ export async function sendDailySummary() {
       clientEmail: lc(d.gmailEmail),
       // Verified category first; an unverifiable one is labelled so, exactly
       // as the poll's own line does it.
-      category:
-        d.clientNotifyCategory || (d.verifyError ? `${d.category} (unverified — check manually)` : d.category),
+      category: d.clientNotifyCategory || d.category,
+      unverified: !d.clientNotifyCategory && Boolean(d.verifyError),
+      company: d.verifyCompany || "",
+      role: d.verifyJobTitle || "",
       subject: d.subject,
       from: d.from,
       receivedAt: d.date,

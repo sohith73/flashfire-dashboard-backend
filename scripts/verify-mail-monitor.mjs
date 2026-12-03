@@ -32,10 +32,10 @@ console.log("\n[2] daily summary header");
 {
   const r = await d.notifyDailySummaryHeader({
     scannedClients: 21, connectedMailboxes: 2, notConnected: 19,
-    totalMails: 57, usefulMails: 3, windowHours: 24, dateLabel: "9/7/2026"
+    totalMails: 57, usefulMails: 3, windowHours: 24
   });
   ok("posted ok", r.ok === true, r.error);
-  ok("title is Daily Mail Summary", (lastEmbed().title || "").includes("Daily Mail Summary"));
+  ok("title is Daily mail report", (lastEmbed().title || "").includes("Daily mail report"));
   ok("shows scanned clients", flat().includes("21"));
   ok("shows useful count", flat().includes("3"));
   ok("green when useful>0", lastEmbed().color === 0x22c55e);
