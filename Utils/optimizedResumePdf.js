@@ -87,6 +87,47 @@ export function withBulletedCustomSections(sections) {
   );
 }
 
+// Leadership subtitles: several per role, full width. The saved resume has
+// `subtitle` plus optional `extraSubtitles`. The PDF server puts `subtitle` in
+// the narrow left column (next to the dates), so each subtitle is sent as its own
+// date-less entry instead, which uses the full width and passes HTML through.
+// Two or more subtitles (or a lone one typed with a leading bullet) are bullets;
+// a single plain subtitle keeps its old look. Keep in sync with
+// leadershipSubtitles.ts in the dashboard frontend.
+const LEAD_TYPED_BULLET = /^\s*[•\-–]\s+/;
+
+export function leadershipSubtitleRows(item) {
+  const raw = [item?.subtitle ?? "", ...(Array.isArray(item?.extraSubtitles) ? item.extraSubtitles : [])]
+    .map((x) => String(x ?? ""))
+    .filter((x) => x.trim() !== "");
+  if (raw.length === 0) return [];
+  const bullet = raw.length >= 2 || LEAD_TYPED_BULLET.test(raw[0]);
+  return raw.map((x) => ({ text: x.replace(LEAD_TYPED_BULLET, "").trim(), bullet }));
+}
+
+const leadRowHtml = (row) =>
+  row.bullet
+    ? `<span style="font-weight:normal;display:block;padding-left:9px;text-indent:-9px;text-align:justify;margin-top:3px;">` +
+      `<span style="display:inline-block;width:9px;text-indent:0;">&bull;</span>${row.text}</span>`
+    : `<span style="font-weight:normal;display:block;text-align:justify;">${row.text}</span>`;
+
+export function withExpandedLeadershipSubtitles(items) {
+  const out = [];
+  for (const item of Array.isArray(items) ? items : []) {
+    const rows = leadershipSubtitleRows(item);
+    const { extraSubtitles: _extra, ...rest } = item || {};
+    if (rows.length === 0) {
+      out.push(rest);
+      continue;
+    }
+    out.push({ ...rest, subtitle: "" });
+    rows.forEach((row, i) =>
+      out.push({ id: `${item?.id ?? "role"}-sub-${i}`, title: leadRowHtml(row), organization: "", subtitle: "", location: "", duration: "" })
+    );
+  }
+  return out;
+}
+
 const hasText = (s) => typeof s === "string" && s.trim() !== "";
 
 // The body /v1/generate-pdf takes, built exactly as the job card's Download
@@ -124,8 +165,9 @@ export function buildPdfPayload({ optimizedResume, resumeData, medical, scale })
     summary: d.summary || "",
     workExperience: d.workExperience || [],
     projects: d.projects || [],
-    leadership: d.leadership || [],
-    skills: d.skills || [],
+    leadership: withExpandedLeadershipSubtitles(d.leadership),
+    // Skills section switched off in the builder: leave it out of the PDF.
+    skills: o.showSkills === false ? [] : d.skills || [],
     education: d.education || [],
     publications: d.publications || [],
     certifications: d.certifications || [],
