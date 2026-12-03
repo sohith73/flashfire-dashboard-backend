@@ -17,11 +17,10 @@
 // Connection nudges ("please connect", "token dead")
 // and auth-error embeds were removed on purpose (Sept 2026): ops asked for a
 // channel with nothing but real milestones in it. Connection health is still
-// logged by the poll and counted in the daily header. Hard-coded here (per request) so it works with no env;
-// ONE_MAIN_DISCORD_FOR_MAIL_NOTIFICATIONS can override it for rotation.
-const MAIL_WEBHOOK =
-  process.env.ONE_MAIN_DISCORD_FOR_MAIL_NOTIFICATIONS ||
-  "https://discord.com/api/webhooks/1535172893590294579/hJQzqUbV_vmreWWdQrNoXS3Z3tMTqMIxZeZ9i9LmHVpewgGyxb858MBb0TIbgNyH7Em7";
+// logged by the poll and counted in the daily header. The webhook comes from
+// ONE_MAIN_DISCORD_FOR_MAIL_NOTIFICATIONS only: a URL in the code is a leaked
+// token (the old hard-coded one is dead, Discord answers 404 Unknown Webhook).
+const MAIL_WEBHOOK = String(process.env.ONE_MAIN_DISCORD_FOR_MAIL_NOTIFICATIONS || "").trim();
 
 /** The single mail-notifications webhook. */
 export function mailNotifyWebhook() {
@@ -413,81 +412,114 @@ export async function notifyMailDigest({ client = {}, mailbox, digest = {}, file
 
 // ─── Public: daily 5am summary ──────────────────────────────────────
 
+export function buildDailySummaryHeader(a = {}, now = new Date()) {
+  const useful = Number(a.usefulMails || 0);
+  const hours = a.windowHours || 24;
+  const day = now.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "Asia/Kolkata" });
+  const connected = Number(a.connectedMailboxes ?? 0);
+  const scanned = Number(a.scannedClients ?? 0);
+  const notConnected = Number(a.notConnected ?? 0);
+  const headline = useful
+    ? `${useful} hiring update${useful === 1 ? "" : "s"} (interview, assessment or offer) arrived for clients in the last ${hours} hours. Each one was posted here when it came in.`
+    : `No interviews, assessments or offers arrived for clients in the last ${hours} hours.`;
+  return {
+    title: `📊 Daily mail report · ${day}`,
+    color: useful > 0 ? 0x22c55e : 0x3b82f6,
+    description: headline,
+    fields: [
+      { name: "Hiring updates", value: String(useful), inline: true },
+      { name: "Inboxes connected", value: `${connected} of ${scanned} active clients`, inline: true },
+      { name: "Emails read", value: String(a.totalMails ?? 0), inline: true },
+      ...(notConnected
+        ? [{ name: "Needs attention", value: `${notConnected} active client${notConnected === 1 ? " has" : "s have"} no inbox connected, so we can't see their replies.`, inline: false }]
+        : [])
+    ],
+    timestamp: now.toISOString(),
+    footer: { text: "Flashfire · Daily mail report, 5 AM IST" }
+  };
+}
+
 /**
- * Header message for the daily summary. Sent once, then followed by one
- * per-useful-mail message via notifyUsefulMailLine().
+ * The 5 AM report. Any hiring update the hourly poll failed to post follows
+ * as its own message via notifyUsefulMailLine().
  *
  * @param {Object} a - { scannedClients, connectedMailboxes, notConnected,
- *                        totalMails, usefulMails, windowHours, dateLabel }
+ *                        totalMails, usefulMails, windowHours }
  * @param {Object} [opts]
- * @param {Array}  [opts.extraEmbeds] - more cards on the same message (the
- *                        client email breakdown), so "one message each
- *                        follows" stays true
+ * @param {Array}  [opts.extraEmbeds] - more cards on the same message (client
+ *                        email breakdown, AI cost)
  */
 export async function notifyDailySummaryHeader(a = {}, { extraEmbeds = [] } = {}) {
-  const useful = Number(a.usefulMails || 0);
-  const embed = {
-    title: "📊 Daily Mail Summary",
-    color: useful > 0 ? 0x22c55e : 0x3b82f6, // green if there's good news, else blue
-    description: a.dateLabel ? `Window: last ${a.windowHours || 24}h · ${a.dateLabel}` : `Last ${a.windowHours || 24} hours`,
-    fields: [
-      { name: "Active clients scanned", value: String(a.scannedClients ?? 0), inline: true },
-      { name: "Mailboxes connected", value: String(a.connectedMailboxes ?? 0), inline: true },
-      { name: "Not connected", value: String(a.notConnected ?? 0), inline: true },
-      { name: "📥 Mails seen", value: String(a.totalMails ?? 0), inline: true },
-      { name: "⭐ Useful (interview / assignment / offer)", value: String(useful), inline: true }
-    ],
-    timestamp: new Date().toISOString(),
-    footer: { text: "FlashFire • Mail • daily 5 AM IST" }
-  };
-  if (useful === 0) {
-    embed.fields.push({ name: "Result", value: "No useful mails in this window. Detail messages follow only when there are.", inline: false });
-  } else {
-    embed.fields.push({ name: "Result", value: `${useful} useful mail(s) — one message each follows. ⬇️`, inline: false });
-  }
   // Discord takes up to 10 embeds per message.
-  const embeds = [embed, ...extraEmbeds.filter(Boolean)].slice(0, 10);
+  const embeds = [buildDailySummaryHeader(a), ...extraEmbeds.filter(Boolean)].slice(0, 10);
   return postToWebhook(MAIL_WEBHOOK, { embeds, allowed_mentions: { parse: [] } });
 }
 
 const USEFUL_META = {
-  interview: { emoji: "🎉", label: "Interview", color: 0x7c3aed },
-  assessment: { emoji: "📝", label: "Assignment", color: 0x0891b2 },
-  offer: { emoji: "🏆", label: "Offer", color: 0x16a34a }
+  interview: { emoji: "🎉", label: "Interview", phrase: "an interview invite", color: 0x7c3aed },
+  assessment: { emoji: "📝", label: "Assessment", phrase: "an assessment", color: 0x0891b2 },
+  offer: { emoji: "🏆", label: "Offer", phrase: "a job offer", color: 0x16a34a }
 };
+const CHECK_COLOR = 0xf59e0b; // amber: a human has to look
+
+// "Acme Talent <no-reply@acme.com>" -> "Acme Talent (no-reply@acme.com)"; a bare
+// address stays as it is. Angle brackets read as noise in Discord.
+function senderLabel(from) {
+  const raw = String(from || "").trim();
+  const m = raw.match(/^"?([^"<]*?)"?\s*<([^>]+)>$/);
+  if (!m) return raw || "Unknown sender";
+  return m[1] ? `${m[1]} (${m[2]})` : m[2];
+}
 
 /**
- * One message per useful mail: "Client (Name) got: <subject> — received <time>".
+ * The card for one hiring update (interview / assessment / offer). Pure, so
+ * the tests read the exact payload.
  *
- * @param {Object} a - { clientName, clientEmail, category, subject, from, receivedAt,
+ * @param {Object} a - { clientName, clientEmail, category, unverified, subject,
+ *                      from, receivedAt, company, role,
  *                      job?: { jobTitle, companyName, source } }
- *   `job` is the card the mail was matched to (src/services/mailJobSource.js).
- *   Without one the line says the mail matched no card, so the source is unknown.
+ *   `job` is the matched card (src/services/mailJobSource.js). `company` and
+ *   `role` are what the AI check read from the mail, used when no card matched.
+ *   `unverified` (or a legacy "x (unverified ...)" category) means the second
+ *   check could not run, so the card asks a human to open the mail.
  */
-export async function notifyUsefulMailLine(a = {}) {
-  const meta = USEFUL_META[a.category] || { emoji: "⭐", label: "Useful", color: 0x22c55e };
-  const embed = {
-    title: `${meta.emoji} ${meta.label} — ${truncate(a.clientName || a.clientEmail || "Client", 80)}`,
-    color: meta.color,
-    description: truncate(`**${a.clientName || a.clientEmail || "A client"}** got: **${a.subject || "(no subject)"}**`, LIMIT.description),
-    fields: [
-      { name: "From", value: truncate(a.from || "—", LIMIT.fieldValue), inline: false },
-      {
-        name: "Received",
-        value: a.receivedAt ? `${discordTimestamp(a.receivedAt)} · ${discordTimestamp(a.receivedAt, "R")}` : "—",
-        inline: true
-      },
-      ...(a.job
-        ? [
-            { name: "Job", value: truncate(`${a.job.jobTitle || "?"} at ${a.job.companyName || "?"}`, LIMIT.fieldValue), inline: false },
-            { name: "Source", value: truncate(a.job.source || "Not recorded", LIMIT.fieldValue), inline: true }
-          ]
-        : [{ name: "Source", value: "Unknown (no matching job card)", inline: true }])
-    ],
+export function buildUsefulMailEmbed(a = {}) {
+  const rawCategory = String(a.category || "");
+  const unverified = a.unverified === true || /unverified/i.test(rawCategory);
+  const category = rawCategory.split(/\s/)[0].toLowerCase();
+  const meta = USEFUL_META[category] || { emoji: "⭐", label: "Hiring update", phrase: "a hiring update", color: 0x22c55e };
+  const who = a.clientName || a.clientEmail || "A client";
+  const company = a.job?.companyName || a.company || "";
+  const role = a.job?.jobTitle || a.role || "";
+  const fromCompany = company ? ` from **${company}**` : "";
+  const forRole = role ? ` for **${role}**` : "";
+  const sentence = unverified
+    ? `This looks like ${meta.phrase} for **${who}**${fromCompany}${forRole}, but our second check could not confirm it. Please open the email and check before telling the client.`
+    : `**${who}** got ${meta.phrase}${fromCompany}${forRole}.`;
+  const fields = [
+    ...(company ? [{ name: "Company", value: truncate(company, LIMIT.fieldValue), inline: true }] : []),
+    ...(role ? [{ name: "Role", value: truncate(role, LIMIT.fieldValue), inline: true }] : []),
+    { name: "From", value: truncate(senderLabel(a.from), LIMIT.fieldValue), inline: false },
+    { name: "Received", value: a.receivedAt ? discordTimestamp(a.receivedAt, "R") : "Unknown", inline: true },
+    {
+      name: "Job source",
+      value: a.job ? truncate(a.job.source || "Not recorded", LIMIT.fieldValue) : "No matching job card on the board",
+      inline: true
+    }
+  ];
+  return {
+    title: truncate(`${unverified ? "⚠️ Please check" : `${meta.emoji} ${meta.label}`} · ${who}`, LIMIT.title),
+    color: unverified ? CHECK_COLOR : meta.color,
+    description: truncate(`${sentence}\n> ${a.subject || "(no subject)"}`, LIMIT.description),
+    fields,
     timestamp: a.receivedAt ? new Date(a.receivedAt).toISOString() : new Date().toISOString(),
-    footer: { text: "FlashFire • Mail update" }
+    footer: { text: "Flashfire · Mail" }
   };
-  return postToWebhook(MAIL_WEBHOOK, { embeds: [embed], allowed_mentions: { parse: [] } });
+}
+
+/** One message per hiring update. See buildUsefulMailEmbed for the shape. */
+export async function notifyUsefulMailLine(a = {}) {
+  return postToWebhook(MAIL_WEBHOOK, { embeds: [buildUsefulMailEmbed(a)], allowed_mentions: { parse: [] } });
 }
 
 /**

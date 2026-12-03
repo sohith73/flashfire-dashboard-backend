@@ -68,15 +68,19 @@ export async function resolvePaymentEmail(...candidateEmails) {
 }
 
 /**
+ * Mongo filter for a client who is live: status "active" and not paused.
+ * `isPaused: { $ne: true }` matches false, null and a missing field, the same
+ * rows the older `$or` of those three matched. Status values are lowercase
+ * (clients-tracking ClientModel enum: "active" | "inactive").
+ */
+export const ACTIVE_UNPAUSED_FILTER = Object.freeze({ status: "active", isPaused: { $ne: true } });
+
+/**
  * Active + unpaused clients (the set the mail monitor cares about).
- * status === "active" AND not paused (isPaused false or absent).
  * @returns {Promise<Array<{email, name, paymentEmail, gmailEmail}>>}
  */
 export async function getActiveUnpausedClients() {
-  const docs = await ClientPaymentLookup.find({
-    status: "active",
-    $or: [{ isPaused: false }, { isPaused: { $exists: false } }, { isPaused: null }]
-  })
+  const docs = await ClientPaymentLookup.find({ ...ACTIVE_UNPAUSED_FILTER })
     .select("email name paymentEmail gmailCredentials.email")
     .lean()
     .catch(() => []);
@@ -89,4 +93,50 @@ export async function getActiveUnpausedClients() {
       gmailEmail: String(d.gmailCredentials?.email || "").toLowerCase().trim()
     }))
     .filter((c) => c.email);
+}
+
+const normAddr = (e) => String(e || "").toLowerCase().trim();
+
+/**
+ * Every address (login email and connected Gmail) of an active, unpaused
+ * client, lowercased. Throws on a DB error so callers can fail closed.
+ * @returns {Promise<Set<string>>}
+ */
+export async function getActiveUnpausedEmailSet() {
+  const docs = await ClientPaymentLookup.find({ ...ACTIVE_UNPAUSED_FILTER })
+    .select("email gmailCredentials.email")
+    .lean();
+  const set = new Set();
+  for (const d of docs || []) {
+    const a = normAddr(d.email);
+    const b = normAddr(d.gmailCredentials?.email);
+    if (a) set.add(a);
+    if (b) set.add(b);
+  }
+  return set;
+}
+
+/**
+ * True only when one of the given addresses belongs to an active, unpaused
+ * client. Case-insensitive. Returns false on any error (fail closed), and
+ * false when no tracking record matches.
+ * @param {...string} emails
+ * @returns {Promise<boolean>}
+ */
+export async function isClientActiveUnpaused(...emails) {
+  const cands = [...new Set(emails.map(normAddr).filter(Boolean))];
+  if (!cands.length) return false;
+  try {
+    const anyOf = cands.map((e) => new RegExp(`^${esc(e)}$`, "i"));
+    const doc = await ClientPaymentLookup.findOne({
+      ...ACTIVE_UNPAUSED_FILTER,
+      $or: [{ email: { $in: anyOf } }, { "gmailCredentials.email": { $in: anyOf } }]
+    })
+      .select("_id")
+      .lean();
+    return !!doc;
+  } catch (err) {
+    console.error(`[clientGate] active check failed, treating as inactive: ${err?.message}`);
+    return false;
+  }
 }

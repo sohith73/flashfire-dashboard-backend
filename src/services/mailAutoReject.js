@@ -185,3 +185,80 @@ export async function autoRejectForDigest(digest, { dryRun = false, jobs, client
     return { outcome: "error", reason: msg };
   }
 }
+
+// ---------------------------------------------------------------------------
+// Per-client catch-up when an operator switches the client ON
+// ---------------------------------------------------------------------------
+
+/** Unclaimed, verified genuine rejections: the same filter scripts/backfill-mail-auto-reject.mjs uses. */
+export function unclaimedRejectionFilter(ownerEmail) {
+  return {
+    ownerEmail,
+    category: "rejection",
+    verifyGenuine: true,
+    verifyConfidence: { $in: ["high", "medium"] },
+    autoRejectStatus: { $in: ["", null] }
+  };
+}
+
+const BACKFILL_FIELDS =
+  "ownerEmail from subject summary snippet urls date internalDate category verifyRan verifyGenuine verifyCategory verifyConfidence verifyCompany verifyJobTitle autoRejectStatus";
+const BACKFILL_LIMIT = 2000;
+const backfillRunning = new Set();
+
+/**
+ * Apply every rejection that reached this client's inbox while their toggle was
+ * off. Those digests were skipped WITHOUT a claim (client_off above), so they
+ * are still unclaimed and this is their one chance.
+ *
+ * Same path as the live poller and the backfill script: autoRejectForDigest()
+ * with its gate, atomic claim and status-pinned job update, so a digest the
+ * poller handles meanwhile is never applied twice. Oldest first, and a card
+ * moved here is reflected in the cached jobs, so a second mail from the same
+ * employer sees it as recently rejected exactly as the live poller would.
+ * The toggle is re-read for every digest: switching the client off again stops
+ * the run. Never throws.
+ *
+ * @param {string} ownerEmail
+ * @param {Object} [opts]
+ * @param {boolean} [opts.dryRun]  match only, write nothing
+ * @param {number}  [opts.limit]
+ * @returns {Promise<{ok:boolean, reason:string, counts:Object}>}
+ */
+export async function backfillClientAutoReject(ownerEmail, { dryRun = false, limit = BACKFILL_LIMIT } = {}) {
+  const email = String(ownerEmail || "").toLowerCase().trim();
+  const counts = { considered: 0, applied: 0, matched: 0, ambiguous: 0, no_match: 0, skipped: 0, client_off: 0, already_handled: 0, error: 0 };
+  if (!email) return { ok: false, reason: "no client", counts };
+  if (!isAutoRejectEnabled()) return { ok: false, reason: "MAIL_AUTO_REJECT is off", counts };
+  if (backfillRunning.has(email)) return { ok: false, reason: "a backfill is already running for this client", counts };
+  backfillRunning.add(email);
+  try {
+    const digests = await MailDigest.find(unclaimedRejectionFilter(email))
+      .select(BACKFILL_FIELDS)
+      .sort({ date: 1 })
+      .limit(limit)
+      .lean();
+    if (!digests.length) return { ok: true, reason: "", counts };
+    const jobs = await loadCandidateJobs(email);
+    for (const d of digests) {
+      counts.considered++;
+      const r = await autoRejectForDigest(d, { dryRun, jobs });
+      counts[r.outcome] = (counts[r.outcome] || 0) + 1;
+      if (r.outcome === "client_off") break;
+      if ((r.outcome === "applied" || r.outcome === "matched") && r.match?.jobId) {
+        const idx = jobs.findIndex((j) => j.jobID === r.match.jobId);
+        if (idx >= 0) {
+          const when = d.date ? new Date(d.date).toISOString() : new Date().toISOString();
+          jobs[idx] = { ...jobs[idx], currentStatus: AUTO_REJECT_STATUS, updatedAt: when };
+        }
+      }
+    }
+    return { ok: true, reason: "", counts };
+  } catch (err) {
+    const msg = String(err?.message || err).slice(0, 300);
+    console.warn(`[mail-auto-reject] client backfill failed: ${msg}`);
+    return { ok: false, reason: msg, counts };
+  } finally {
+    backfillRunning.delete(email);
+  }
+}

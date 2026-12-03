@@ -14,6 +14,12 @@ import { companyAllowlistGate } from "../Utils/companyAllowlist.js";
 import { jobLinkKey } from "../Utils/jobLinkKey.js";
 import { classifyApplyUrl } from "../Utils/applyUrlPolicy.js";
 import { initialAutoOptimization } from "../Utils/autoOptimizationState.js";
+import { isClientActiveUnpaused } from "../Schema_Models/ClientPaymentLookup.js";
+
+// No jobs are fetched, judged or added for an inactive or paused client. A
+// failed lookup counts as inactive.
+const CLIENT_INACTIVE_MESSAGE =
+  "This client is inactive or paused. No jobs are fetched or added until they are active again.";
 
 // How many jobs this client may still receive: the smaller of today's daily
 // allowance and the lifetime PLAN allowance (Prime 160, Ignite 250, ...).
@@ -369,6 +375,10 @@ export const runJobApiScrape = async (req, res) => {
     const clientEmail = cleanEmail(req.params.email);
     if (!clientEmail.includes("@")) return res.status(400).json({ success: false, message: "bad email" });
 
+    if (!(await isClientActiveUnpaused(clientEmail))) {
+      return res.status(409).json({ success: false, error: "CLIENT_INACTIVE", message: CLIENT_INACTIVE_MESSAGE });
+    }
+
     const settings = await JobApiSettings.findOne({ clientEmail, provider: "adzuna" }).lean();
     if (!settings) {
       return res.status(400).json({ success: false, error: "NOT_CONFIGURED",
@@ -540,6 +550,10 @@ export const ingestJobApiJobs = async (req, res) => {
     if (rawJobs.length > MAX_INGEST_JOBS) {
       return res.status(413).json({ success: false, error: "TOO_MANY_JOBS",
         message: `at most ${MAX_INGEST_JOBS} jobs per request; got ${rawJobs.length}` });
+    }
+
+    if (!(await isClientActiveUnpaused(clientEmail))) {
+      return res.status(409).json({ success: false, error: "CLIENT_INACTIVE", message: CLIENT_INACTIVE_MESSAGE });
     }
 
     // Clean every job, and give each a unique id: the judge reports its

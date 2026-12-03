@@ -106,3 +106,45 @@ test("ATS no-reply senders are not treated as newsletters when the subject is a 
   const cal = classify("notifications@calendly.com", "Interview confirmed: Thursday 2 PM ET", "Your interview with Hooli has been scheduled.");
   assert.equal(cal.category, "interview");
 });
+
+// ── German rejections (Dec 2026: a German-market client's all fell through) ──
+
+const GERMAN_REJECTIONS = [
+  ["Ihre Bewerbung als Projektmanager", "Sehr geehrter Herr Naveen, leider müssen wir Ihnen mitteilen, dass wir uns für einen anderen Kandidaten entschieden haben."],
+  ["Rückmeldung zur Bewerbung KB Marketing", "Hallo Naveen, leider müssen wir dir mitteilen, dass wir deine Bewerbung aktuell nicht weiter berücksichtigen können."],
+  ["Absage zu Ihrer Bewerbung", "Sehr geehrter Herr Naveen, vielen Dank für Ihr Interesse."],
+  ["Ihre Bewerbung", "Nach sorgfältiger Prüfung können wir Ihre Bewerbung leider nicht berücksichtigen."],
+  ["Ihre Bewerbung", "Leider können wir Ihnen keine positive Rückmeldung geben."],
+  ["Ihre Bewerbung", "Leider sind Sie nicht in die engere Auswahl gekommen."],
+  ["Ihre Bewerbung", "Die Stelle wurde zwischenzeitlich anderweitig besetzt."],
+  ["Ihre Bewerbung", "Wir haben uns nach reiflicher Überlegung gegen Ihre Bewerbung entschieden."],
+  ["Ihre Bewerbung", "Wir haben uns für andere Bewerber entschieden, deren Profil besser passt."],
+  ["Ihre Bewerbung", "Wir haben uns zugunsten einer anderen Kandidatin entschieden."],
+  ["Deine Bewerbung", "Leider mussten wir uns gegen eine weitere Berücksichtigung deiner Bewerbung entscheiden."],
+  ["Ihre Bewerbung", "Leider muessen wir Ihnen mitteilen, dass es diesmal nicht geklappt hat."],
+  // Decomposed umlaut (u + combining diaeresis), as some mailers send it.
+  ["Ihre Bewerbung", "Leider müssen wir Ihnen mitteilen, dass wir anders entschieden haben."]
+];
+
+test("German rejections are rejections", () => {
+  for (const [subject, body] of GERMAN_REJECTIONS) {
+    assert.equal(classify("Recruiting <jobs@acme.de>", subject, body).category, "rejection", `${subject} | ${body}`);
+  }
+});
+
+test("German acknowledgements, invites and reschedules are not rejections", () => {
+  const cases = [
+    ["Ihre Bewerbung bei Acme", "Vielen Dank für Ihre Bewerbung, wir melden uns in Kürze bei Ihnen."],
+    ["Eingangsbestätigung", "Vielen Dank für Ihre Bewerbung. Sollten wir Ihre Bewerbung nicht berücksichtigen können, werden Ihre Daten nach sechs Monaten gelöscht."],
+    ["Eingangsbestätigung", "Sollten Sie nicht in die engere Auswahl kommen, informieren wir Sie per E-Mail."],
+    ["Eingangsbestätigung", "Sollten Sie innerhalb von vier Wochen keine positive Rückmeldung erhalten, ist die Stelle vergeben."],
+    ["Eingangsbestätigung", "Bewerbungen per Post können nicht berücksichtigt werden. Sie erhalten eine Zusage oder Absage innerhalb von vier Wochen."],
+    ["Einladung zum Vorstellungsgespräch", "Wir möchten Sie gerne zu einem Vorstellungsgespräch einladen."],
+    ["Ihr Interview", "Leider müssen wir den Termin verschieben. Passt Ihnen Donnerstag um 10 Uhr?"],
+    ["Absage Termin Vorstellungsgespräch", "Leider müssen wir den Termin absagen, wir melden uns mit einem neuen Vorschlag."]
+  ];
+  for (const [subject, body] of cases) {
+    assert.notEqual(classify("Recruiting <jobs@acme.de>", subject, body).category, "rejection", `${subject} | ${body}`);
+  }
+  assert.equal(classify("Recruiting <jobs@acme.de>", "Ihr Interview", "Leider müssen wir den Termin verschieben. Passt Ihnen Donnerstag?").category, "interview");
+});

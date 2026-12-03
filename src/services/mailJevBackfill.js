@@ -133,17 +133,27 @@ export function embedSize(e) {
   for (const f of e.fields || []) n += (f.name || "").length + (f.value || "").length;
   return n;
 }
-const scoreOf = (reason) => (/\(([\d.]+)\)/.exec(reason || "") || [])[1] || "";
+const LABEL = {
+  interview: "interview", assessment: "assessment", offer: "offer", rejection: "rejection",
+  recruiter: "recruiter message", none: "nothing", other: "nothing"
+};
+const label = (c) => LABEL[String(c || "").toLowerCase()] || String(c || "nothing").replace(/_/g, " ");
+const niceDay = (d) => {
+  const t = d ? new Date(d) : null;
+  return t && !Number.isNaN(t.getTime())
+    ? t.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "Asia/Kolkata" })
+    : "";
+};
 
+// One finding, said the way ops would say it.
 function findingLine(r) {
-  if (r.kind === "error") return `🔴 ${md(clip(r.subject, 90))}\n↳ ${md(r.from)} · ${day(r.date)} · AI failed: ${md(clip(r.why, 80))}`;
-  const s = scoreOf(r.reason);
-  const who = r.engine === "jev" ? "Jev" : "fallback model";
-  const icon = r.found ? "🟢" : "🟡";
-  return (
-    `${icon} ${md(clip(r.subject, 90))}\n` +
-    `↳ ${md(r.from)} · ${day(r.date)} · recorded: **${md(r.recorded) || "-"}** · ${who}: **${md(r.category)}**${s ? ` ${s}` : ""}`
-  );
+  const head = `${md(clip(r.subject, 90))} · ${md(r.from) || "unknown sender"} · ${niceDay(r.date)}`;
+  if (r.kind === "error") return `⚠️ **Could not check** · ${head}`;
+  if (r.found) {
+    const what = MILESTONES.has(r.category) || r.category === "rejection" ? `possible missed ${label(r.category)}` : label(r.category);
+    return `🟢 **${what.replace(/^./, (x) => x.toUpperCase())}** · ${head}\n↳ we filed it as ${label(r.recorded)}`;
+  }
+  return `🟡 **Maybe not a real ${label(r.recorded)}** · ${head}\n↳ we filed it as ${label(r.recorded)}, the AI sees no hiring step`;
 }
 
 /**
@@ -153,27 +163,25 @@ function findingLine(r) {
 export function buildBackfillMessages({ client = {}, clientEmail = "", results = [], requestedBy = "", now = new Date() }) {
   const tot = backfillTotals(results);
   const who = client.name || clientEmail || "Client";
-  const dates = results.map((r) => day(r.date)).filter(Boolean).sort();
-  const span = dates.length ? `${dates[0]} to ${dates[dates.length - 1]}` : "-";
+  const dates = results.map((r) => r.date).filter((d) => day(d)).sort((x, y) => new Date(x) - new Date(y));
+  const span = dates.length ? `${niceDay(dates[0])} to ${niceDay(dates[dates.length - 1])}` : "";
+  const read = tot.jev + tot.fallback;
   const summary = {
-    title: clip(`🔎 Jev on previous mails: ${who}`, 250),
+    title: clip(`🔁 Past email review · ${who}`, 250),
     color: tot.findings ? 0xf59e0b : 0x22c55e,
     description:
-      `Jev re-read ${tot.mails} stored mails (${span}). Read-only: no client email, no card moved.\n` +
-      `Old mail is judged on sender, subject and the stored preview, because full bodies are not kept.\n\n` +
+      `We re-checked ${md(who)}'s last ${tot.mails} emails${span ? ` (${span})` : ""}. Nothing was changed and nobody was emailed.\n\n` +
       (tot.findings
-        ? `**${tot.findings}** worth a look below: 🟢 Jev found a hiring step the pipeline did not record, 🟡 the pipeline recorded one Jev does not see, 🔴 the call failed.`
-        : "Jev agrees with everything the pipeline recorded."),
+        ? `**${tot.findings} need a human look** (listed below). 🟢 the AI thinks we missed a hiring step, 🟡 we flagged one the AI doubts, ⚠️ the check failed.`
+        : "Everything we recorded looks right.") +
+      "\nOld emails are judged on the sender, subject and preview only.",
     fields: [
-      { name: "Client", value: md(clientEmail) || "-", inline: false },
-      { name: "Read by Jev", value: String(tot.jev), inline: true },
-      { name: "Jev found", value: String(tot.found), inline: true },
-      { name: "Agrees", value: String(tot.agree), inline: true },
-      { name: "Skipped (promo)", value: String(tot.skipped), inline: true },
-      { name: "Mails", value: String(tot.mails), inline: true },
-      { name: "Fallback / errors", value: `${tot.fallback} / ${tot.errors}`, inline: true }
+      { name: "Reviewed", value: String(read), inline: true },
+      { name: "Look right", value: String(tot.agree), inline: true },
+      { name: "Need a look", value: String(tot.findings), inline: true },
+      { name: "Promotions skipped", value: String(tot.skipped), inline: true }
     ],
-    footer: { text: `FlashFire • Jev watch backfill${requestedBy ? ` • run by ${clip(requestedBy, 60)}` : ""}` },
+    footer: { text: `Flashfire · Past email review${requestedBy ? ` · requested by ${clip(requestedBy, 60)}` : ""}` },
     timestamp: new Date(now).toISOString()
   };
 
@@ -198,7 +206,7 @@ export function buildBackfillMessages({ client = {}, clientEmail = "", results =
   let size = embedSize(summary);
   let dropped = 0;
   for (const lines of chunks) {
-    const embed = { color: 0xf59e0b, description: lines.join("\n\n") };
+    const embed = { color: 0xf59e0b, description: lines.join("\n") };
     const n = embedSize(embed);
     const current = messages[messages.length - 1];
     if (current.length < EMBEDS_PER_MESSAGE && size + n <= MESSAGE_BUDGET) {

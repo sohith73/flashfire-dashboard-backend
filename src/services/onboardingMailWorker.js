@@ -31,7 +31,11 @@
 
 import cron from "node-cron";
 import { JobModel } from "../../Schema_Models/JobModel.js";
-import { ClientPaymentLookup } from "../../Schema_Models/ClientPaymentLookup.js";
+import {
+  ClientPaymentLookup,
+  ACTIVE_UNPAUSED_FILTER,
+  isClientActiveUnpaused
+} from "../../Schema_Models/ClientPaymentLookup.js";
 import { OnboardingMailState, ONBOARDING_BACKFILL_MARKER } from "../../Schema_Models/OnboardingMailState.js";
 import { sendViaSmtp, isSmtpConfigured, isMailCategoryPaused, MAIL_CATEGORY } from "../../Utils/smtpSender.js";
 import { isClientMailOffDay, CLIENT_MAIL_HOLD_REASON } from "../../Utils/clientMailDays.js";
@@ -145,9 +149,10 @@ async function backfillOnce() {
 
 // ── Detect clients who have just crossed >3 applied cards, and schedule them. ──
 async function detectAndSchedule() {
-  // Candidate clients = tracked clients with a valid payment email, not already
-  // handled (no OnboardingMailState doc).
-  const clients = await ClientPaymentLookup.find({})
+  // Candidate clients = active, unpaused tracked clients with a valid payment
+  // email, not already handled (no OnboardingMailState doc). A paused or
+  // inactive client is picked up on a later tick once they are live again.
+  const clients = await ClientPaymentLookup.find({ ...ACTIVE_UNPAUSED_FILTER })
     .select("email name planType paymentEmail")
     .lean()
     .catch(() => []);
@@ -258,6 +263,14 @@ export async function sendDue() {
     if (idx > 0) {
       const prevSentAt = doc.steps[idx - 1].sentAt;
       if (prevSentAt && Date.now() - new Date(prevSentAt).getTime() < SPACING_MIN * 60 * 1000) continue;
+    }
+
+    // Re-checked right before sending: a client paused after scheduling gets
+    // nothing. The step keeps its attempts and resumes if they go live again.
+    // A failed lookup counts as inactive.
+    if (!(await isClientActiveUnpaused(doc.clientEmail))) {
+      console.log(`[onboarding-mail] held '${step.key}' for ${doc.clientEmail}: client_inactive`);
+      continue;
     }
 
     const rendered = renderOnboardingEmail({ key: step.key, clientName: doc.clientName, clientEmail: doc.paymentEmail });

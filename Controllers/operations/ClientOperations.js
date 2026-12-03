@@ -446,6 +446,13 @@ export const isClientLocked = async (clientEmail) => {
     const emailLower = clientEmail.toLowerCase();
     
     const client = await ClientModel.findOne({ email: emailLower }).select('status isPaused onboardingPhase').lean();
+    // An inactive client is always locked, onboarding or not.
+    if (client && client.status !== "active") {
+      return {
+        isLocked: true,
+        message: "Client is inactive"
+      };
+    }
     // Block add job only when paused and NOT in onboarding ("new"). New status clients can add job cards.
     if (client && client.isPaused && !client.onboardingPhase) {
       return {

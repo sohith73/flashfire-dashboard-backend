@@ -425,9 +425,10 @@ async function deliver({ digestDoc, client, mailbox }) {
     clientEmail: mailbox,
     // An ops-eligible digest without a client category is one the AI verifier
     // could not check (outage) — tell ops it needs a human eye.
-    category:
-      digestDoc.clientNotifyCategory ||
-      (digestDoc.verifyError ? `${digestDoc.category} (unverified — check manually)` : digestDoc.category),
+    category: digestDoc.clientNotifyCategory || digestDoc.category,
+    unverified: !digestDoc.clientNotifyCategory && Boolean(digestDoc.verifyError),
+    company: digestDoc.verifyCompany || "",
+    role: digestDoc.verifyJobTitle || "",
     subject: digestDoc.subject,
     from: digestDoc.from,
     receivedAt: digestDoc.date,

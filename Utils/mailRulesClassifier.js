@@ -69,6 +69,26 @@ const REJECTION_STRONG = [
   // French: "nous sommes au regret", "ne pas donner suite".
   /\bau regret de vous informer\b/i,
   /\bne (?:pas )?(?:pouvons|pourrons|donnerons) (?:pas )?(?:donner )?suite\b/i,
+  // German (Dec 2026: a German-market client's rejections all fell through).
+  // Each phrase is anchored on the refusal itself, not on "leider" or
+  // "Bewerbung" alone: "leider muessen wir den Termin verschieben" is an
+  // interview being moved and "Bewerbungen per E-Mail koennen nicht
+  // beruecksichtigt werden" is acknowledgement boilerplate. Acknowledgements
+  // also say what happens IF it does not work out ("Sollten wir Ihre Bewerbung
+  // nicht beruecksichtigen koennen, ..."), so those conditionals are excluded.
+  // Umlauts may also arrive as "ue" / "oe".
+  /\bleider (?:m(?:ü|ue)ssen|mussten|k(?:ö|oe)nnen|konnten|m(?:ö|oe)chten) wir (?:ihnen |dir |euch )?(?:mitteilen|keine (?:zusage|positive|position|stelle)|eine absage|(?:ihre|deine|eure) bewerbung (?:leider )?nicht)/i,
+  /\b(?:f(?:ü|ue)r|zugunsten) (?:eine[nrs]? |einen )?andere[nrms]? (?:kandidat|bewerber)[^.!?\n]{0,40}?\bentschieden\b/i,
+  /\bzugunsten (?:eines |einer )?andere[nrs]? (?:kandidat|bewerber)/i,
+  /(?<!\b(?:sollten|falls|wenn|sofern) wir )\b(?:ihre|deine|sie|dich) (?:[\wäöüß]+ ){0,3}?nicht (?:weiter |mehr |l(?:ä|ae)nger )?ber(?:ü|ue)cksichtig/i,
+  /(?<!\b(?:sollten|falls|wenn|sofern) wir )\b(?:ihnen|dir) (?:leider )?keine positive r(?:ü|ue)ckmeldung\b/i,
+  /(?<!\b(?:sollten|falls|wenn|sofern) (?:sie|du) )\bnicht in die (?:engere|n(?:ä|ae)chste) auswahl\b/i,
+  /\banderweitig (?:besetzt|vergeben)\b/i,
+  /\bgegen (?:ihre|deine) (?:bewerbung|kandidatur)[^.!?\n]{0,30}?\bentschieden\b/i,
+  /\bgegen eine weitere ber(?:ü|ue)cksichtigung\b/i,
+  /\bnicht f(?:ü|ue)r (?:sie|dich) entschieden\b/i,
+  /\b(?:eine )?absage (?:erteilen|mitteilen|geben|aussprechen)\b/i,
+  /\bkeine zusage (?:geben|erteilen|machen)\b/i,
   /\bnot to proceed with your (?:application|candidacy)\b/i,
   /\bunable to (?:offer|move forward|progress|proceed)\b/i,
   /\bnot progressing your (?:application|candidacy)\b/i,
@@ -112,10 +132,19 @@ const REJECTION_WEAK = [
   /\bfuture opportunities\b/i
 ];
 
+// Strong only in the SUBJECT. "Absage" ("rejection") heads many German
+// rejections, but a body may say "you will get a Zusage or Absage by Friday",
+// and "Absage Vorstellungsgespraech" / "Absage Termin" cancels an interview slot.
+const REJECTION_SUBJECT_STRONG = [/\babsage\b/i];
+const SUBJECT_NOT_REJECTION = /\b(?:termin|vorstellungsgespr(?:ä|ae)ch|gespr(?:ä|ae)ch|interview|meeting|telefonat|call)/i;
+
 /** Exported so the verify script can report which half fired. */
 export function rejectionSignal(subject, body) {
   const hay = `${subject}\n${body}`;
   if (anyMatch(REJECTION_STRONG, subject)) return { hit: true, strength: "strong", priority: "high" };
+  if (anyMatch(REJECTION_SUBJECT_STRONG, subject) && !SUBJECT_NOT_REJECTION.test(subject)) {
+    return { hit: true, strength: "strong", priority: "high" };
+  }
   if (anyMatch(REJECTION_STRONG, body)) return { hit: true, strength: "strong", priority: "medium" };
   // Two independent weak phrases. One on its own is ordinary recruiter English.
   const weakHits = REJECTION_WEAK.filter((re) => re.test(hay)).length;
@@ -279,6 +308,8 @@ const NAMED_ENTITIES = {
 };
 export function normalizeMailText(text) {
   return String(text || "")
+    // Composed form, so "u" + combining diaeresis reads as the "ü" the German patterns spell.
+    .normalize("NFC")
     .replace(/&([a-z]+);/gi, (m, name) => NAMED_ENTITIES[name.toLowerCase()] ?? m)
     .replace(/&#(\d{1,6});/g, (m, n) => { const c = Number(n); return c > 0 && c < 0x110000 ? String.fromCodePoint(c) : m; })
     .replace(/&#x([0-9a-f]{1,6});/gi, (m, h) => { const c = parseInt(h, 16); return c > 0 && c < 0x110000 ? String.fromCodePoint(c) : m; })
@@ -412,6 +443,7 @@ export function actionForCategory(category) {
 // Exported for the verification script.
 export const __patterns = {
   REJECTION_STRONG,
+  REJECTION_SUBJECT_STRONG,
   REJECTION_WEAK,
   OFFER,
   OFFER_WEAK,
