@@ -59,6 +59,10 @@ const MailDigestSchema = new mongoose.Schema(
     discordPostedAt: { type: Date, default: null },
     discordError: { type: String, default: "" },
     discordAttempts: { type: Number, default: 0 },
+    // Why a milestone was NOT posted to Discord. "duplicate-outcome": the same
+    // client + employer + category was already posted within 14 days (an
+    // updated invite, a reminder). Set means "decided, never retry".
+    discordSkippedReason: { type: String, default: "" },
 
     // Second-stage AI verification (mailMilestoneVerifier). Runs only on mails
     // the rules classifier flagged as interview/assessment/offer. verifyRan
@@ -123,8 +127,10 @@ const MailDigestSchema = new mongoose.Schema(
     // Client milestone-alert state (SendGrid → the client).
     // clientNotifyEligible is decided once, when the digest is created, from the
     // AI category. clientNotifiedAt !== null is the dedupe guard: the client is
-    // emailed at most once per source mail. clientNotifySkippedReason records why
-    // an eligible mail was NOT emailed (e.g. no recipient, notifications off).
+    // emailed at most once per source mail, and at most once per OUTCOME (one
+    // interview that sends five mails is one email; see Utils/mailOutcomeKey.js).
+    // clientNotifySkippedReason records why an eligible mail was NOT emailed
+    // (e.g. no recipient, notifications off, "duplicate-outcome").
     clientNotifyEligible: { type: Boolean, default: false, index: true },
     clientNotifyCategory: { type: String, default: "" },
     clientNotifiedAt: { type: Date, default: null },
@@ -133,7 +139,10 @@ const MailDigestSchema = new mongoose.Schema(
     clientNotifyMessageId: { type: String, default: "" }, // SMTP message-id = proof of send
     clientNotifyError: { type: String, default: "" },
     clientNotifyAttempts: { type: Number, default: 0 },
-    clientNotifySkippedReason: { type: String, default: "" }
+    clientNotifySkippedReason: { type: String, default: "" },
+    // _id of the earlier digest this one repeats, when a notify path skipped it
+    // as "duplicate-outcome" (Utils/mailOutcomeKey.js). Audit only.
+    outcomeDuplicateOf: { type: String, default: "" }
   },
   { timestamps: true }
 );
@@ -146,5 +155,11 @@ MailDigestSchema.index({ discordPostedAt: 1, createdAt: 1 });
 MailDigestSchema.index({ autoRejectStatus: 1, autoRejectAt: -1 }, { sparse: true });
 // Pending client alerts: eligible, not yet sent. Backs the retry sweep.
 MailDigestSchema.index({ gmailEmail: 1, clientNotifyEligible: 1, clientNotifiedAt: 1 });
+// Outcome dedupe (src/services/mailOutcomeDedupe.js): before each milestone
+// email or Discord line, the client's milestones within 14 days either side.
+// { ownerEmail, date } alone would walk every mail the client got in those 28
+// days (thousands for a busy inbox); opsNotifyEligible narrows it to the
+// handful of milestones.
+MailDigestSchema.index({ ownerEmail: 1, opsNotifyEligible: 1, date: -1 });
 
 export const MailDigest = mongoose.model("MailDigest", MailDigestSchema);

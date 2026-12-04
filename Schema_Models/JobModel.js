@@ -321,13 +321,15 @@ export const JobSchema = new mongoose.Schema({
   // Second-stage screening tracking (secondJudgeWorker). Only set to
   // 'pending' for jobs pushed by the JR-Direct extension auto-judge flow.
   // The worker opens the real employer site via the scraper and re-judges the
-  // full posting text against the client profile. Outcomes:
-  //   • CLOSED/EXPIRED posting (skipKind 'threshold') → moved to the Removed
-  //     column ("removed by AI") straight away; nobody can apply to it.
-  //   • LOCATION mismatch (skipKind 'location-mismatch') → 'failed', i.e.
-  //     FLAGGED for operator review. The job stays in its column and is never
-  //     auto-removed; an operator resolves it to 'reviewed' (keep or remove).
+  // full posting text against the client profile. The worker FLAGS, it never
+  // removes. Outcomes:
+  //   • CLOSED/EXPIRED posting (skipKind 'threshold', shown as "Posting looks
+  //     closed") or LOCATION mismatch (skipKind 'location-mismatch') → 'failed',
+  //     i.e. FLAGGED for operator review. The job stays in its column; an
+  //     operator resolves it to 'reviewed' (keep or remove).
   //   • 'passed' / 'skipped' → kept, no move.
+  // (Before Dec 2026 a closed posting was moved to Removed as "removed by AI"
+  // with status 'reviewed'; those rows are left as they are.)
   secondJudge: {
     status: {
       type: String,
@@ -342,8 +344,8 @@ export const JobSchema = new mongoose.Schema({
     // Grade from the second judge (0-100) and the operator-facing reason.
     score: { type: Number, default: null },
     reason: { type: String, default: null },
-    // Which check failed: 'threshold' (closed/expired posting — auto-removed),
-    // 'location-mismatch' (flagged for review), or '' when the job passed.
+    // Which check failed: 'threshold' (closed/expired posting) or
+    // 'location-mismatch'; both are flagged for review. '' when the job passed.
     // null means the row predates this field (pre-upgrade flag).
     skipKind: { type: String, default: null },
     // How many chars the scraper returned for the real-site JD (diagnostics).

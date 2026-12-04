@@ -56,6 +56,7 @@ import { classifyMailByRules, actionForCategory, hasMilestoneSubject } from "../
 import { triageSkipReason } from "../../Utils/mailPromoFilter.js";
 import { verifyMilestoneMail, milestoneGate, verifyRejectionMail } from "./mailMilestoneVerifier.js";
 import { autoRejectForDigest } from "./mailAutoReject.js";
+import { checkDuplicateOutcome, markDuplicateOutcome } from "./mailOutcomeDedupe.js";
 import { isJevWatchOn, jevWatchRow, postJevWatch } from "./mailJevWatch.js";
 import { shouldSuppressSender, recordVerdict } from "./mailVerifierLearning.js";
 import { applyLearnedExclusions, proposeAndStoreExclusion, retireExclusionRule } from "./mailRegexLearner.js";
@@ -420,7 +421,24 @@ async function verifyAsRejection({ msg, fromTriage, mailbox, messageId }) {
 // assignment / offer). No heavy embed, no attachments, no per-mail spam for
 // promos or job alerts — only the digests marked clientNotifyEligible ever get
 // here. discordPostedAt is the at-most-once guard; a failed post is retried.
+// One line per OUTCOME: a reminder or updated invite for a milestone already
+// posted within 14 days is recorded as discordSkippedReason "duplicate-outcome"
+// and not posted (Utils/mailOutcomeKey.js).
 async function deliver({ digestDoc, client, mailbox }) {
+  let dup;
+  try {
+    dup = await checkDuplicateOutcome(digestDoc, "ops");
+  } catch (e) {
+    // Not posted and not stamped: the pending retry picks it up next tick.
+    console.warn(`[mail-poll] outcome lookup failed for ${digestDoc.messageId}, retrying later: ${errorText(e)}`);
+    return false;
+  }
+  if (dup.duplicate) {
+    await markDuplicateOutcome(digestDoc, "ops", dup);
+    console.log(`[mail-poll] ${mailbox}: ${digestDoc.messageId} repeats ${dup.key} (already posted, digest ${dup.of}), not posted`);
+    return false;
+  }
+
   const result = await notifyUsefulMailLine({
     clientName: client?.name || client?.email || mailbox,
     clientEmail: mailbox,
@@ -472,6 +490,8 @@ async function retryPendingDigests({ user, client, state }) {
     // retrying pre-upgrade docs that only carry clientNotifyEligible.
     $or: [{ opsNotifyEligible: true }, { opsNotifyEligible: { $exists: false }, clientNotifyEligible: true }],
     discordPostedAt: null,
+    // A repeat of an outcome already posted is decided, not pending.
+    discordSkippedReason: { $in: ["", null] },
     createdAt: { $gte: cutoff },
     discordAttempts: { $lt: MAX_DELIVERY_ATTEMPTS }
   })

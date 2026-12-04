@@ -6,6 +6,8 @@
 //   sendDailySummary()  — the 5 AM IST job. Posts one header message with the
 //   last-24h totals, then ONE separate message per useful mail
 //   (interview / assignment / offer): "Client (Name) got: <subject> — received <time>".
+//   Counts are per OUTCOME, not per mail: five mails about one interview are
+//   one hiring update (Utils/mailOutcomeKey.js).
 //
 // The hourly "please connect / please reconnect" nudges that used to live here
 // were removed in Sept 2026: ops wants that channel to carry nothing but real
@@ -30,6 +32,8 @@ import {
 import { collectClientMailRows, summarizeClientMail, buildClientMailEmbed } from "./clientMailSummary.js";
 import { jobSourceForMail } from "./mailJobSource.js";
 import { mailAiCostEmbed } from "../../Utils/mailAiCostEmbed.js";
+import { countDistinctOutcomes } from "../../Utils/mailOutcomeKey.js";
+import { checkDuplicateOutcome, markDuplicateOutcome } from "./mailOutcomeDedupe.js";
 
 // ─── Fixed tuning (hard-coded; no env knobs) ─────────────────────────
 const SUMMARY_WINDOW_HOURS = 24; // daily summary looks back this far
@@ -115,17 +119,20 @@ export async function sendDailySummary() {
     // to each. usefulDocs below is only the unposted remainder; do not
     // conflate them.
     MailDigest.find(verifiedMilestone)
+      // The from / company / thread fields build the outcome key.
       .select(
-        "gmailEmail ownerEmail clientNotifyEligible clientNotifiedAt clientNotifySkippedReason clientNotifyError"
+        "gmailEmail ownerEmail clientNotifyEligible clientNotifiedAt clientNotifySkippedReason clientNotifyError " +
+          "from fromEmail threadId messageId verifyCompany category clientNotifyCategory date"
       )
       .lean()
       .catch(() => []),
     // discordPostedAt: null keeps this a catch-up, not a re-post: the poll
     // stamps every line it delivers, so only the handful it failed to deliver
     // (webhook 5xx, a crash between post and stamp) are left for 5 AM.
-    MailDigest.find({ ...verifiedMilestone, discordPostedAt: null })
-      // summary/snippet/urls/verify* feed the job matcher for the Source line.
-      .select("gmailEmail ownerEmail subject from date category clientNotifyCategory verifyError messageId summary snippet urls internalDate verifyCompany verifyJobTitle")
+    MailDigest.find({ ...verifiedMilestone, discordPostedAt: null, discordSkippedReason: { $in: ["", null] } })
+      // summary/snippet/urls/verify* feed the job matcher for the Source line;
+      // fromEmail/threadId feed the outcome dedupe.
+      .select("gmailEmail ownerEmail subject from fromEmail threadId date category clientNotifyCategory verifyError messageId summary snippet urls internalDate verifyCompany verifyJobTitle")
       .sort({ date: 1 })
       .lean()
       .catch(() => [])
@@ -140,7 +147,8 @@ export async function sendDailySummary() {
   const clientNameFor = (d) =>
     nameByAddr.get(lc(d.gmailEmail)) || nameByAddr.get(lc(d.ownerEmail)) || lc(d.gmailEmail) || "A client";
 
-  const usefulInWindow = usefulAll.length;
+  // Distinct outcomes, not mails: an invite plus its reminders is one update.
+  const usefulInWindow = countDistinctOutcomes(usefulAll).total;
 
   // Client email breakdown for the same window. A read failure still posts
   // the header, with an error card in place of the numbers.
@@ -166,6 +174,21 @@ export async function sendDailySummary() {
   // Then one message per useful mail.
   let posted = 0;
   for (const d of usefulDocs) {
+    // Same one-line-per-outcome rule as the poll. Oldest first, and each post
+    // is stamped before the next check, so of several unposted mails for one
+    // outcome only the first goes out. A lookup failure leaves the mail for
+    // the poll's own retry.
+    let dup;
+    try {
+      dup = await checkDuplicateOutcome(d, "ops");
+    } catch (e) {
+      console.warn(`[mail-monitor] outcome lookup failed for ${d.messageId || d._id}, not posted: ${e.message}`);
+      continue;
+    }
+    if (dup.duplicate) {
+      await markDuplicateOutcome(d, "ops", dup);
+      continue;
+    }
     if (SEND_GAP_MS) await sleep(SEND_GAP_MS);
     const res = await notifyUsefulMailLine({
       clientName: clientNameFor(d),

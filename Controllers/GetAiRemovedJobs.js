@@ -7,9 +7,23 @@
 //
 // Response: { success, page, limit, total, totalPages, jobs: [{
 //   jobID, _id, jobTitle, companyName, joblink, removalReason, removalDate,
-//   secondJudgeReason, secondJudgeScore }] }
+//   secondJudgeReason, secondJudgeScore, flagKind, flagLabel }] }
+//
+// flagKind is secondJudge.skipKind: 'threshold' (the posting looks closed or
+// expired), 'location-mismatch', or '' on rows that predate the field.
+// flagLabel is the operator-facing name for it.
 
 import { JobModel } from "../Schema_Models/JobModel.js";
+
+const FLAG_LABELS = {
+  threshold: "Posting looks closed",
+  "location-mismatch": "Location mismatch",
+};
+
+/** Operator-facing name for a second-stage flag kind. Exported for tests. */
+export function secondJudgeFlagLabel(skipKind) {
+  return FLAG_LABELS[String(skipKind || "")] || "Flagged by AI";
+}
 
 export default async function GetAiRemovedJobs(req, res) {
   try {
@@ -25,9 +39,10 @@ export default async function GetAiRemovedJobs(req, res) {
     const limit = Math.min(Math.max(limitRaw, 1), 50); // top-5 default, cap at 50
     const skip = (page - 1) * limit;
 
-    // Second-stage screening now FLAGS jobs (secondJudge.status:'failed')
-    // instead of removing them — the operator decides. List those flagged jobs
-    // with their reason so the CRM modal surfaces the AI's concerns.
+    // Second-stage screening FLAGS jobs (secondJudge.status:'failed'), both
+    // closed postings and location mismatches, instead of removing them; the
+    // operator decides. List those flagged jobs with their reason so the CRM
+    // modal surfaces the AI's concerns.
     const query = {
       userID: email,
       "secondJudge.status": "failed",
@@ -60,6 +75,8 @@ export default async function GetAiRemovedJobs(req, res) {
       currentStatus: j.currentStatus || "",
       secondJudgeReason: j.secondJudge?.reason || "",
       secondJudgeScore: j.secondJudge?.score ?? null,
+      flagKind: j.secondJudge?.skipKind || "",
+      flagLabel: secondJudgeFlagLabel(j.secondJudge?.skipKind),
     }));
 
     return res.status(200).json({

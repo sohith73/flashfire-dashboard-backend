@@ -420,7 +420,7 @@ export function buildDailySummaryHeader(a = {}, now = new Date()) {
   const scanned = Number(a.scannedClients ?? 0);
   const notConnected = Number(a.notConnected ?? 0);
   const headline = useful
-    ? `${useful} hiring update${useful === 1 ? "" : "s"} (interview, assessment or offer) arrived for clients in the last ${hours} hours. Each one was posted here when it came in.`
+    ? `${useful} hiring update${useful === 1 ? "" : "s"} (interview, assessment or offer) arrived for clients in the last ${hours} hours. Each one was posted here when it came in; reminders and updated invites for the same one are counted and posted once.`
     : `No interviews, assessments or offers arrived for clients in the last ${hours} hours.`;
   return {
     title: `📊 Daily mail report · ${day}`,

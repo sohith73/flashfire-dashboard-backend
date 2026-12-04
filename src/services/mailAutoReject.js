@@ -17,6 +17,12 @@
 //     the card meanwhile wins.
 //   - Every outcome, including no_match, is written to the digest
 //     (autoReject* fields) with the previous card status for a manual revert.
+//   - One rejection OUTCOME moves at most one card. Some employers send the
+//     same rejection twice (or a follow-up). A mail whose outcome key
+//     (client + employer + role, else subject; Utils/mailOutcomeKey.js)
+//     matches a rejection that already moved a card is recorded as skipped
+//     "duplicate-outcome" and never matched, so it cannot fall through to the
+//     client's OTHER card at that employer, however long after it arrives.
 //   - FAIL-SOFT: nothing here throws. The poll must never break on this.
 //
 // Two switches, both must be on:
@@ -30,6 +36,7 @@ import { JobModel } from "../../Schema_Models/JobModel.js";
 import { MailDigest } from "../../Schema_Models/MailDigest.js";
 import { ClientReminderConfig } from "../../Schema_Models/ClientReminderConfig.js";
 import { matchRejectionToJob, MATCH_STATUS } from "../../Utils/rejectionJobMatcher.js";
+import { outcomeKey, DUPLICATE_OUTCOME_REASON } from "../../Utils/mailOutcomeKey.js";
 
 /** Actor suffix on the card, in the same "<status> by <who>" shape as manual moves. */
 export const AUTO_REJECT_STATUS = "rejected by Mail";
@@ -102,6 +109,24 @@ export async function loadCandidateJobs(ownerEmail) {
     .lean();
 }
 
+// Everything outcomeKey() reads for a rejection, plus what the audit line names.
+const OUTCOME_FIELDS = "_id ownerEmail gmailEmail category from fromEmail subject threadId messageId verifyCompany verifyJobTitle autoRejectStatus autoRejectJobId";
+
+/**
+ * Rejection outcomes that already moved one of this client's cards:
+ * outcome key -> { digestId, jobId }. Throws on a database error.
+ */
+export async function loadAppliedRejectionOutcomes(ownerEmail) {
+  const applied = await MailDigest.find({ ownerEmail, autoRejectStatus: "applied" }).select(OUTCOME_FIELDS).lean();
+  const out = new Map();
+  for (const d of applied) {
+    if (d.autoRejectStatus !== "applied") continue;
+    const key = outcomeKey({ ...d, category: "rejection" });
+    if (key && !out.has(key)) out.set(key, { digestId: String(d._id), jobId: d.autoRejectJobId || "" });
+  }
+  return out;
+}
+
 const nowIST = () => new Date().toLocaleString("en-IN", { timeZone: TIMEZONE });
 
 async function record(digestId, fields) {
@@ -116,10 +141,12 @@ async function record(digestId, fields) {
  * @param {boolean} [opts.dryRun]  match only; write nothing (no claim, no job update)
  * @param {Array}  [opts.jobs]     pre-loaded candidate jobs (backfill batches them per client)
  * @param {boolean} [opts.clientOn] pre-read per-client toggle (backfill caches it per client)
+ * @param {Map}    [opts.appliedOutcomes] pre-loaded loadAppliedRejectionOutcomes() (backfill keeps it
+ *                 current as it goes); read from Mongo when absent
  * @returns {Promise<{outcome:string, reason:string, match?:Object}>}
  *   outcome: applied | matched (dry run) | ambiguous | no_match | skipped | client_off | already_handled | error
  */
-export async function autoRejectForDigest(digest, { dryRun = false, jobs, clientOn } = {}) {
+export async function autoRejectForDigest(digest, { dryRun = false, jobs, clientOn, appliedOutcomes } = {}) {
   try {
     if (!isAutoRejectEnabled()) return { outcome: "skipped", reason: "MAIL_AUTO_REJECT is off" };
     const gate = autoRejectGate(digest);
@@ -130,10 +157,32 @@ export async function autoRejectForDigest(digest, { dryRun = false, jobs, client
     const on = clientOn ?? (await isClientAutoRejectOn(digest.ownerEmail));
     if (!on) return { outcome: "client_off", reason: CLIENT_OFF_REASON };
 
+    // The same rejection, already applied by an earlier mail: record it and
+    // stop before the matcher can pick another card. A lookup failure throws
+    // into the catch below (recorded as error, nothing moved).
+    const key = outcomeKey(digest);
+    const applied = key ? (appliedOutcomes ?? (await loadAppliedRejectionOutcomes(digest.ownerEmail))) : null;
+    const prior = key ? applied.get(key) : null;
+    if (prior && prior.digestId !== String(digest._id)) {
+      const reason = `${DUPLICATE_OUTCOME_REASON}: this rejection already moved card ${prior.jobId || "?"} (digest ${prior.digestId})`;
+      if (dryRun) return { outcome: "skipped", reason };
+      const claim = await MailDigest.updateOne(
+        { _id: digest._id, $or: [{ autoRejectStatus: "" }, { autoRejectStatus: { $exists: false } }] },
+        { $set: { autoRejectStatus: "claimed" } }
+      );
+      if (!claim.modifiedCount) return { outcome: "already_handled", reason: "claimed elsewhere" };
+      await record(digest._id, { autoRejectStatus: "skipped", autoRejectJobId: prior.jobId || "", autoRejectReason: reason.slice(0, 300) });
+      return { outcome: "skipped", reason };
+    }
+
     const candidateJobs = jobs ?? (await loadCandidateJobs(digest.ownerEmail));
     const match = matchRejectionToJob(mailFactsFromDigest(digest), candidateJobs);
 
     if (dryRun) {
+      // A dry run keeps the caller's map current too, so its counts match what a real run would do.
+      if (match.status === MATCH_STATUS.MATCHED && key && appliedOutcomes) {
+        appliedOutcomes.set(key, { digestId: String(digest._id), jobId: match.job.jobID });
+      }
       return { outcome: match.status === MATCH_STATUS.MATCHED ? "matched" : match.status, reason: match.reason, match };
     }
 
@@ -171,6 +220,7 @@ export async function autoRejectForDigest(digest, { dryRun = false, jobs, client
       autoRejectPreviousStatus: job.currentStatus,
       autoRejectReason: match.reason.slice(0, 300)
     });
+    if (key && appliedOutcomes) appliedOutcomes.set(key, { digestId: String(digest._id), jobId: job.jobID });
     return { outcome: "applied", reason: match.reason, match };
   } catch (err) {
     const msg = String(err?.message || err).slice(0, 300);
@@ -202,7 +252,7 @@ export function unclaimedRejectionFilter(ownerEmail) {
 }
 
 const BACKFILL_FIELDS =
-  "ownerEmail from subject summary snippet urls date internalDate category verifyRan verifyGenuine verifyCategory verifyConfidence verifyCompany verifyJobTitle autoRejectStatus";
+  "ownerEmail gmailEmail from fromEmail threadId messageId subject summary snippet urls date internalDate category verifyRan verifyGenuine verifyCategory verifyConfidence verifyCompany verifyJobTitle autoRejectStatus";
 const BACKFILL_LIMIT = 2000;
 const backfillRunning = new Set();
 
@@ -240,9 +290,10 @@ export async function backfillClientAutoReject(ownerEmail, { dryRun = false, lim
       .lean();
     if (!digests.length) return { ok: true, reason: "", counts };
     const jobs = await loadCandidateJobs(email);
+    const appliedOutcomes = await loadAppliedRejectionOutcomes(email);
     for (const d of digests) {
       counts.considered++;
-      const r = await autoRejectForDigest(d, { dryRun, jobs });
+      const r = await autoRejectForDigest(d, { dryRun, jobs, appliedOutcomes });
       counts[r.outcome] = (counts[r.outcome] || 0) + 1;
       if (r.outcome === "client_off") break;
       if ((r.outcome === "applied" || r.outcome === "matched") && r.match?.jobId) {

@@ -87,3 +87,28 @@ test("a read failure becomes an error card, not a missing header", () => {
   const e = buildClientMailEmbed(null, { error: "connection reset" });
   assert.match(e.description, /connection reset/);
 });
+
+test("useful mails are counted per outcome, not per mail", () => {
+  const axion = (o) => ({ ownerEmail: "c@x.com", from: "Samuel Lim <samuel.lim@axionray.com>", category: "interview", clientNotifyCategory: "interview", clientNotifyEligible: true, date: at, ...o });
+  const s = summarizeClientMail({
+    since,
+    until,
+    useful: [
+      // One interview: the invite was emailed, its update and reminder were not.
+      axion({ clientNotifiedAt: at }),
+      axion({ clientNotifySkippedReason: "duplicate-outcome" }),
+      axion({ clientNotifySkippedReason: "duplicate-outcome" }),
+      // A reminder whose invite was emailed before this window.
+      { ownerEmail: "c@x.com", from: "Illumio Hiring Team <no-reply@ashbyhq.com>", category: "interview", clientNotifyCategory: "interview", clientNotifyEligible: true, clientNotifySkippedReason: "duplicate-outcome" },
+      // Same employer, other category: its own outcome.
+      axion({ category: "assessment", clientNotifyCategory: "assessment" })
+    ]
+  });
+  assert.equal(s.alerts.useful, 3);
+  assert.equal(s.alerts.emailed, 1);
+  assert.equal(s.alerts.waiting, 1);
+  assert.equal(s.alerts.notSent, 1);
+  assert.deepEqual(s.alerts.reasons, { "duplicate-outcome": 1 });
+  const by = Object.fromEntries(buildClientMailEmbed(s).fields.map((f) => [f.name, f.value]));
+  assert.equal(by["⭐ Clients told about the useful mails"], "1 of 3 emailed to 1 client · 1 waiting to send · 1 not sent (1 already told earlier)");
+});

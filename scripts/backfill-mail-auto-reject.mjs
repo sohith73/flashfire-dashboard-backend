@@ -27,7 +27,7 @@
 
 import mongoose from "mongoose";
 import { MailDigest } from "../Schema_Models/MailDigest.js";
-import { autoRejectForDigest, loadCandidateJobs, autoRejectGate, isClientAutoRejectOn } from "../src/services/mailAutoReject.js";
+import { autoRejectForDigest, loadCandidateJobs, loadAppliedRejectionOutcomes, autoRejectGate, isClientAutoRejectOn } from "../src/services/mailAutoReject.js";
 
 const args = Object.fromEntries(
   process.argv.slice(2).map((a) => {
@@ -64,7 +64,7 @@ if (since) filter.date = { $gte: since };
 if (client) filter.ownerEmail = client;
 
 let q = MailDigest.find(filter)
-  .select("ownerEmail from subject summary snippet urls date internalDate category verifyRan verifyGenuine verifyCategory verifyConfidence verifyCompany verifyJobTitle autoRejectStatus")
+  .select("ownerEmail gmailEmail from fromEmail threadId messageId subject summary snippet urls date internalDate category verifyRan verifyGenuine verifyCategory verifyConfidence verifyCompany verifyJobTitle autoRejectStatus")
   .sort({ ownerEmail: 1, date: 1 }) // oldest first within a client: the first rejection takes the card
   .lean();
 if (limit) q = q.limit(limit);
@@ -80,7 +80,7 @@ const cid = (e) => {
   return clientIds.get(e);
 };
 
-let jobsCache = { owner: null, on: false, jobs: [] };
+let jobsCache = { owner: null, on: false, jobs: [], appliedOutcomes: new Map() };
 for (const d of digests) {
   if (!autoRejectGate(d).ok) {
     counts.skipped++;
@@ -88,7 +88,13 @@ for (const d of digests) {
   }
   if (jobsCache.owner !== d.ownerEmail) {
     const on = await isClientAutoRejectOn(d.ownerEmail);
-    jobsCache = { owner: d.ownerEmail, on, jobs: on ? await loadCandidateJobs(d.ownerEmail) : [] };
+    jobsCache = {
+      owner: d.ownerEmail,
+      on,
+      jobs: on ? await loadCandidateJobs(d.ownerEmail) : [],
+      // Rejections that already moved a card: a resend of one must not move another.
+      appliedOutcomes: on ? await loadAppliedRejectionOutcomes(d.ownerEmail) : new Map()
+    };
   }
   if (!jobsCache.on) {
     counts.client_off++;
@@ -97,7 +103,7 @@ for (const d of digests) {
   owners.add(d.ownerEmail);
   const jobs = jobsCache.jobs;
 
-  const r = await autoRejectForDigest(d, { dryRun: !APPLY, jobs, clientOn: true });
+  const r = await autoRejectForDigest(d, { dryRun: !APPLY, jobs, clientOn: true, appliedOutcomes: jobsCache.appliedOutcomes });
   const key = r.outcome === "applied" ? "applied" : r.outcome;
   counts[key] = (counts[key] || 0) + 1;
 
