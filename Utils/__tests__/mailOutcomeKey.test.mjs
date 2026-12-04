@@ -8,6 +8,7 @@ import {
   normalizeCompany,
   normalizeDisplayName,
   employerFromSenderEmail,
+  employerFromAtsLocalPart,
   employerKey,
   registrableDomain,
   normalizeJobTitle,
@@ -82,7 +83,10 @@ test("employer key: company, then domain, then display name, then thread, then m
   assert.deepEqual(employerKey({ from: "Recruiting <recruiting@accenture.paradox.ai>" }), { key: "accenture", source: "domain" });
   assert.deepEqual(employerKey({ from: "Illumio Hiring Team <no-reply@ashbyhq.com>" }), { key: "illumio", source: "name" });
   assert.deepEqual(employerKey({ from: "NVIDIA HR <nvidia@myworkday.com>" }), { key: "nvidia", source: "name" });
-  assert.deepEqual(employerKey({ from: "walmart@myworkday.com", threadId: "t1", messageId: "m1" }), { key: "thread:t1", source: "thread" });
+  assert.deepEqual(employerKey({ from: "walmart@myworkday.com", threadId: "t1", messageId: "m1" }), { key: "walmart", source: "local" });
+  assert.deepEqual(employerKey({ from: "no-reply@ashbyhq.com", threadId: "t1", messageId: "m1" }), { key: "thread:t1", source: "thread" });
+  // A display name still wins over the local part.
+  assert.deepEqual(employerKey({ from: "NVIDIA HR <nvidia@myworkday.com>" }), { key: "nvidia", source: "name" });
   assert.deepEqual(employerKey({ from: "noreply@greenhouse.io", messageId: "m1" }), { key: "message:m1", source: "message" });
   // fromEmail wins over a malformed header.
   assert.deepEqual(employerKey({ from: "Jane", fromEmail: "jane@acme.com" }), { key: "acme", source: "domain" });
@@ -243,4 +247,19 @@ test("digests with nothing to group on stay separate", () => {
     { _id: "b", ownerEmail: "c@x.com", clientNotifyCategory: "interview" }
   ]);
   assert.equal(r.total, 2);
+});
+
+test("ATS local part names the employer unless it is generic", () => {
+  assert.equal(employerFromAtsLocalPart("walmart@myworkday.com"), "walmart");
+  assert.equal(employerFromAtsLocalPart("Acme-Corp@greenhouse-mail.io"), "acme");
+  assert.equal(employerFromAtsLocalPart("walmart@wd5.myworkday.com"), "walmart", "ATS subdomain host");
+  for (const g of ["noreply", "no-reply", "donotreply", "do-not-reply", "notifications", "notification", "careers", "jobs", "recruiting", "recruitment", "talent", "hr", "hiring", "info", "mail", "team", "support", "No_Reply", "do.not.reply"]) {
+    assert.equal(employerFromAtsLocalPart(`${g}@myworkday.com`), "", g);
+  }
+  // Only ATS senders: an employer's own domain or free mail never uses the local part.
+  assert.equal(employerFromAtsLocalPart("walmart@gmail.com"), "");
+  assert.equal(employerFromAtsLocalPart("samuel.lim@axionray.com"), "");
+  assert.equal(employerFromAtsLocalPart(""), "");
+  // No display name, ATS sender with a generic local part: falls through to the thread.
+  assert.deepEqual(employerKey({ from: "support@hackerrankforwork.com", threadId: "t9" }), { key: "thread:t9", source: "thread" });
 });

@@ -18,7 +18,9 @@
 //           left of the ATS host ("accenture").
 //        c. the sender display name, normalized, with recruiting noise words
 //           removed.
-//        d. threadId, then messageId.
+//        d. for an ATS sender, the address local part when it is not generic
+//           (walmart@myworkday.com -> "walmart").
+//        e. threadId, then messageId.
 //   2. Interview / assessment / offer: one outcome per
 //        (client, employer key, category); a mail more than
 //        DUPLICATE_WINDOW_DAYS after the last notified one counts again.
@@ -153,6 +155,43 @@ const ATS_INFRA_LABELS = new Set([
 ]);
 const ATS_INFRA_LABEL_RX = /^(?:wd\d+|em\d*|mg\d*|e\d+|s\d+|us\d+|eu\d+|mail\d+|bounce\w*|\d+)$/;
 
+// Local parts that name a mailbox role, not an employer (rule 1d).
+const GENERIC_LOCAL_PARTS = new Set([
+  "noreply",
+  "no-reply",
+  "donotreply",
+  "do-not-reply",
+  "notifications",
+  "notification",
+  "careers",
+  "jobs",
+  "recruiting",
+  "recruitment",
+  "talent",
+  "hr",
+  "hiring",
+  "info",
+  "mail",
+  "team",
+  "support"
+]);
+
+/**
+ * Rule 1d. The employer an ATS sender's local part names
+ * (walmart@myworkday.com -> "walmart"), or "" when the sender is not on an
+ * ATS host or the local part is generic.
+ */
+export function employerFromAtsLocalPart(email) {
+  const [local = "", host = ""] = String(email || "").toLowerCase().split("@");
+  if (!local || !host || !atsHostOf(host)) return "";
+  // "no_reply" and "No.Reply" are the same generic mailbox as "no-reply".
+  const plainLocal = local.replace(/\+.*$/, "");
+  if (GENERIC_LOCAL_PARTS.has(plainLocal) || GENERIC_LOCAL_PARTS.has(plainLocal.replace(/[._]/g, "-")) || GENERIC_LOCAL_PARTS.has(plainLocal.replace(/[^a-z0-9]/g, ""))) {
+    return "";
+  }
+  return normalizeCompany(plainLocal);
+}
+
 // Second-level labels that make a three-label registrable domain (acme.co.uk).
 const SECOND_LEVEL_LABELS = new Set(["co", "com", "org", "net", "ac", "gov", "edu", "ltd", "plc"]);
 
@@ -249,7 +288,7 @@ export function employerFromSenderEmail(email) {
 /**
  * Rule 1. Who the outcome is with.
  * @param {Object} d  digest (lean or doc): verifyCompany, from, fromEmail, threadId, messageId, _id
- * @returns {{key: string, source: "company"|"domain"|"name"|"thread"|"message"|"none"}}
+ * @returns {{key: string, source: "company"|"domain"|"name"|"local"|"thread"|"message"|"none"}}
  */
 export function employerKey(d = {}) {
   const company = normalizeCompany(d.verifyCompany);
@@ -259,6 +298,8 @@ export function employerKey(d = {}) {
   if (domain) return { key: domain, source: "domain" };
   const display = normalizeDisplayName(name);
   if (display) return { key: display, source: "name" };
+  const local = employerFromAtsLocalPart(email);
+  if (local) return { key: local, source: "local" };
   if (d.threadId) return { key: `thread:${d.threadId}`, source: "thread" };
   if (d.messageId) return { key: `message:${d.messageId}`, source: "message" };
   // Nothing to group on: the mail is its own outcome.
