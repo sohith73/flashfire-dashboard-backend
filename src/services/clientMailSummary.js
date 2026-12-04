@@ -8,7 +8,9 @@
 //   onboardingmailstates onboarding emails sent (steps[].sentAt)
 //   clientemaillogs      plan milestone emails, written by clients-tracking
 //   maildigests          the useful mails in the window and whether the client
-//                        was emailed about each one
+//                        was emailed about each one. Counted per OUTCOME
+//                        (client + employer + category, Utils/mailOutcomeKey.js),
+//                        so an invite and its reminders are one useful mail.
 //
 // summarizeClientMail() is pure so the counting rules are testable without Mongo.
 
@@ -16,6 +18,7 @@ import mongoose from "mongoose";
 import { ReminderDelivery } from "../../Schema_Models/ReminderDelivery.js";
 import { OnboardingMailState } from "../../Schema_Models/OnboardingMailState.js";
 import { isClientMailOffDay } from "../../Utils/clientMailDays.js";
+import { outcomeKey, DUPLICATE_OUTCOME_REASON } from "../../Utils/mailOutcomeKey.js";
 
 const lc = (s) => String(s || "").toLowerCase().trim();
 
@@ -65,6 +68,21 @@ function alertOutcome(d) {
   return "waiting";
 }
 
+// When one outcome has several mails, the outcome reads as the best thing that
+// happened to any of them: emailed beats waiting beats failed beats not sent.
+const OUTCOME_RANK = { emailed: 4, waiting: 3, failed: 2, notSent: 1, notForClient: 0 };
+
+/** Group the window's useful mails by outcome; a mail with no key is its own outcome. */
+function groupByOutcome(useful) {
+  const groups = new Map();
+  useful.forEach((d, i) => {
+    const key = outcomeKey(d) || `row:${i}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(d);
+  });
+  return [...groups.values()];
+}
+
 /**
  * Pure. Turns the raw rows into the numbers the card prints.
  */
@@ -101,9 +119,12 @@ export function summarizeClientMail({ reminders = [], onboarding = [], milestone
   }
   ms.clients = msClients.size;
 
-  const alerts = { useful: useful.length, emailed: 0, waiting: 0, failed: 0, notSent: 0, notForClient: 0, clients: 0, reasons: {} };
+  const outcomes = groupByOutcome(useful);
+  const alerts = { useful: outcomes.length, emailed: 0, waiting: 0, failed: 0, notSent: 0, notForClient: 0, clients: 0, reasons: {} };
   const alertClients = new Set();
-  for (const d of useful) {
+  for (const group of outcomes) {
+    let d = group[0];
+    for (const g of group) if (OUTCOME_RANK[alertOutcome(g)] > OUTCOME_RANK[alertOutcome(d)]) d = g;
     const o = alertOutcome(d);
     alerts[o] += 1;
     if (o === "emailed") {
@@ -131,7 +152,8 @@ const SKIP_LABEL = {
   stale_digest: "too old",
   rollout_allowlist: "not in rollout",
   unverified_pre_verifier_digest: "unverified",
-  smtp_not_configured: "mail not configured"
+  smtp_not_configured: "mail not configured",
+  [DUPLICATE_OUTCOME_REASON]: "already told earlier"
 };
 
 const joinParts = (parts) => parts.filter(Boolean).join(" · ") || "none";

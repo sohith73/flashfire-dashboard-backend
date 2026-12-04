@@ -15,6 +15,10 @@
 //    stored on the MailDigest at creation time. Positive milestones only.
 //  • Idempotent: clientNotifiedAt is the dedupe guard, flipped only after the
 //    send is accepted. A retry can never double-send.
+//  • One email per OUTCOME, not per mail: an interview that produces an invite,
+//    an updated invite and three reminders emails the client once. A later mail
+//    for the same client + employer + category within 14 days is skipped as
+//    "duplicate-outcome" (Utils/mailOutcomeKey.js); after that it counts again.
 //  • FAIL-SOFT: a send failure is recorded and retried on later ticks (capped),
 //    and NEVER blocks the poll or the Discord path.
 
@@ -28,6 +32,8 @@ import {
 } from "../../Utils/clientMailTemplates.js";
 import { ClientReminderConfig } from "../../Schema_Models/ClientReminderConfig.js";
 import { unsubscribeHeaders, UNSUB_STREAMS } from "../../Utils/unsubscribe.js";
+import { DUPLICATE_OUTCOME_REASON } from "../../Utils/mailOutcomeKey.js";
+import { checkDuplicateOutcome, markDuplicateOutcome } from "./mailOutcomeDedupe.js";
 
 // ─── Fixed config (hard-coded; the only runtime input is SMTP_USER/SMTP_PASS) ──
 const ENABLED = true; // gated upstream by the poll's master switch
@@ -221,6 +227,23 @@ export async function notifyClientForDigest({ digestDoc, client, mailbox }) {
   // well inside MAX_ALERT_AGE_HOURS.
   if (isClientMailOffDay()) return "held";
 
+  // One email per outcome. Checked last, right before sending, so it sees every
+  // alert already sent (including one sent moments ago in the same poll).
+  // A lookup failure holds the alert for the next tick instead of guessing:
+  // no attempt is burned, and the 48h age guard still bounds it.
+  let dup;
+  try {
+    dup = await checkDuplicateOutcome(digestDoc, "client");
+  } catch (e) {
+    console.warn(`[client-notify] ${mailbox}: outcome lookup failed for ${digestDoc.messageId}, held: ${e.message}`);
+    return "held";
+  }
+  if (dup.duplicate) {
+    await markDuplicateOutcome(digestDoc, "client", dup);
+    console.log(`[client-notify] ${mailbox}: ${digestDoc.messageId} repeats ${dup.key} (already emailed, digest ${dup.of}), skipped`);
+    return "skipped";
+  }
+
   const { subject, html, text } = renderClientMilestoneEmail({
     client,
     digest: digestDoc,
@@ -300,7 +323,11 @@ export async function retryPendingClientNotifications({ gmailEmail, client, limi
     // Only AI-verified milestones may retry; pre-verifier backlog stays parked.
     verifyGenuine: true,
     clientNotifiedAt: null,
-    clientNotifyAttempts: { $lt: MAX_ATTEMPTS }
+    clientNotifyAttempts: { $lt: MAX_ATTEMPTS },
+    // Final decisions are not retried: a repeat of an outcome already emailed
+    // stays a repeat, and a stale alert only gets older. Without this they sit
+    // at the head of the oldest-first sweep and crowd out real retries.
+    clientNotifySkippedReason: { $nin: [DUPLICATE_OUTCOME_REASON, "stale_digest"] }
   })
     .sort({ date: 1 })
     .limit(limit);

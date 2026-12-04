@@ -57,6 +57,8 @@ beforeEach(() => {
   };
   delete process.env.MAIL_AUTO_REJECT;
   JobModel.updateOne = async (filter, update) => { jobWrites.push({ filter, update }); return jobResult; };
+  // No earlier rejection has moved a card unless a test says so.
+  MailDigest.find = () => chainOf([]);
   MailDigest.updateOne = async (filter, update) => {
     digestWrites.push({ filter, update });
     return update.$set?.autoRejectStatus === "claimed" ? claimResult : { modifiedCount: 1 };
@@ -262,7 +264,11 @@ test("client backfill: applies unclaimed rejections oldest first through the liv
   const seen = {};
   const d1 = digest({ date: new Date("2026-11-01T10:00:00Z") });
   const d2 = digest({ date: new Date("2026-11-02T10:00:00Z") }); // same employer, no other card: must not move anything else
-  MailDigest.find = (filter) => { seen.filter = filter; return chainOf([d1, d2], seen); };
+  MailDigest.find = (filter) => {
+    if (filter.autoRejectStatus === "applied") return chainOf([]);
+    seen.filter = filter;
+    return chainOf([d1, d2], seen);
+  };
   JobModel.find = () => chainOf([acmeJob(), acmeJob({ jobID: "j2", jobTitle: "Product Designer" })]);
   const r = await backfillClientAutoReject("Client@Example.com");
   assert.equal(r.ok, true);
@@ -277,9 +283,12 @@ test("client backfill: applies unclaimed rejections oldest first through the liv
   const claims = digestWrites.filter((w) => w.update.$set?.autoRejectStatus === "claimed");
   assert.equal(claims.length, 2);
   for (const c of claims) assert.ok(c.filter.$or, "claim is conditional on an unclaimed digest");
-  // The second mail sees the card it already moved, so it does not fall through to the other card.
-  assert.equal(r.counts.applied + r.counts.ambiguous + r.counts.no_match, 2);
+  // The second mail is the same rejection again: recorded as a duplicate
+  // outcome, never matched, so it cannot fall through to the other card.
+  assert.equal(r.counts.skipped, 1);
   assert.notEqual(jobWrites.at(-1).filter.jobID, "j2");
+  const dupRecord = digestWrites.find((w) => w.filter._id === d2._id && w.update.$set?.autoRejectStatus === "skipped");
+  assert.match(dupRecord.update.$set.autoRejectReason, /^duplicate-outcome: this rejection already moved card j1/);
 });
 
 test("client backfill: a digest claimed elsewhere is not applied twice", async () => {
@@ -362,4 +371,55 @@ test("operations PUT: off -> on answers 200 at once and kicks off the client bac
   } finally {
     ClientReminderConfig.findOneAndUpdate = savedFOU;
   }
+});
+
+test("a resent rejection never moves a second card, however long after the first", async () => {
+  // The first mail moved j1 (Data Analyst at Acme). The client also has j2, a
+  // second live Data Analyst card at Acme. Three weeks later the employer
+  // resends the same rejection: past the matcher's 7-day guard, so without the
+  // outcome check it would move j2.
+  const first = digest({ autoRejectStatus: "applied", autoRejectJobId: "j1", date: new Date("2026-10-20T12:00:00Z") });
+  const resend = digest({ date: new Date("2026-11-10T12:00:00Z") });
+  const queries = [];
+  MailDigest.find = (filter) => { queries.push(filter); return chainOf([first]); };
+  const jobs = [
+    acmeJob({ currentStatus: "rejected by Mail", updatedAt: "20/10/2026, 6:00:00 pm" }),
+    acmeJob({ jobID: "j2" })
+  ];
+  const r = await autoRejectForDigest(resend, { jobs });
+  assert.equal(r.outcome, "skipped");
+  assert.match(r.reason, /duplicate-outcome/);
+  assert.equal(jobWrites.length, 0, "no card moved");
+  assert.deepEqual(queries[0], { ownerEmail: "client@example.com", autoRejectStatus: "applied" });
+  // Claimed first, then recorded, so it is never looked at again.
+  assert.equal(digestWrites[0].update.$set.autoRejectStatus, "claimed");
+  assert.equal(digestWrites.at(-1).update.$set.autoRejectStatus, "skipped");
+  assert.equal(digestWrites.at(-1).update.$set.autoRejectJobId, "j1");
+
+  // Dry run: same answer, nothing written.
+  digestWrites = [];
+  const dry = await autoRejectForDigest(digest({ date: new Date("2026-11-10T12:00:00Z") }), { jobs, dryRun: true });
+  assert.equal(dry.outcome, "skipped");
+  assert.equal(digestWrites.length, 0);
+});
+
+test("a different role at the same employer is a different rejection and still applies", async () => {
+  const first = digest({ autoRejectStatus: "applied", autoRejectJobId: "j1", verifyCompany: "Acme", verifyJobTitle: "Data Analyst" });
+  MailDigest.find = () => chainOf([first]);
+  const other = digest({
+    verifyCompany: "Acme",
+    verifyJobTitle: "Product Designer",
+    subject: "Your application to Acme",
+    summary: "Thank you for applying for the Product Designer role at Acme. We will not be moving forward."
+  });
+  const r = await autoRejectForDigest(other, { jobs: [acmeJob({ jobID: "j2", jobTitle: "Product Designer" })] });
+  assert.equal(r.outcome, "applied");
+  assert.equal(jobWrites[0].filter.jobID, "j2");
+});
+
+test("the applied-outcome lookup failing moves nothing", async () => {
+  MailDigest.find = () => { throw new Error("mongo down"); };
+  const r = await autoRejectForDigest(digest(), { jobs: [acmeJob()] });
+  assert.equal(r.outcome, "error");
+  assert.equal(jobWrites.length, 0);
 });
