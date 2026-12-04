@@ -81,6 +81,8 @@ test("employer key: company, then domain, then display name, then thread, then m
   assert.deepEqual(employerKey({ verifyCompany: "Accenture", from: "Recruiting <recruiting@accenture.paradox.ai>" }), { key: "accenture", source: "company" });
   assert.deepEqual(employerKey({ from: "Samuel Lim <samuel.lim@axionray.com>" }), { key: "axionray", source: "domain" });
   assert.deepEqual(employerKey({ from: "Recruiting <recruiting@accenture.paradox.ai>" }), { key: "accenture", source: "domain" });
+  assert.equal(employerKey({ from: '"JPMorgan Chase & Co. Human Resources" <eino.fa.sender@workflow.mail.us2.cloud.oracle.com>' }).key, "jpmorganchase");
+  assert.equal(employerKey({ from: "WorkdaySystem_DoNotReply <thomsonreuters@myworkday.com>" }).key, "thomsonreuters");
   assert.deepEqual(employerKey({ from: "Illumio Hiring Team <no-reply@ashbyhq.com>" }), { key: "illumio", source: "name" });
   assert.deepEqual(employerKey({ from: "NVIDIA HR <nvidia@myworkday.com>" }), { key: "nvidia", source: "name" });
   assert.deepEqual(employerKey({ from: "walmart@myworkday.com", threadId: "t1", messageId: "m1" }), { key: "walmart", source: "local" });

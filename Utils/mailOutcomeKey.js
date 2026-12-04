@@ -67,6 +67,7 @@ export const ATS_DOMAINS = new Set([
   "successfactors.com",
   "taleo.net",
   "oraclecloud.com",
+  "cloud.oracle.com",
   "bamboohr.com",
   "workablemail.com",
   "workable.com",
@@ -123,6 +124,10 @@ const DISPLAY_NOISE_WORDS = new Set([
   "jobs",
   "noreply",
   "notifications",
+  "workdaysystem",
+  "donotreply",
+  "human",
+  "resources",
   "via"
 ]);
 
@@ -151,9 +156,10 @@ const ATS_INFRA_LABELS = new Set([
   "uk",
   "ca",
   "au",
-  "in"
+  "in",
+  "workflow"
 ]);
-const ATS_INFRA_LABEL_RX = /^(?:wd\d+|em\d*|mg\d*|e\d+|s\d+|us\d+|eu\d+|mail\d+|bounce\w*|\d+)$/;
+const ATS_INFRA_LABEL_RX = /^(?:wd\d+|em\d*|mg\d*|e\d+|s\d+|us\d+|eu\d+|ap\d+|mail\d+|bounce\w*|\d+)$/;
 
 // Local parts that name a mailbox role, not an employer (rule 1d).
 const GENERIC_LOCAL_PARTS = new Set([
