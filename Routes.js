@@ -666,16 +666,12 @@ app.get("/api/auto-optimization/status", async (req, res) => {
   }
 });
 
-// Mark optimized resume as seen (operations clicks card)
-app.patch("/api/jobs/:jobId/mark-resume-seen", async (req, res) => {
-  try {
-    const { jobId } = req.params;
-    await AutoOptJobModel.findByIdAndUpdate(jobId, { $set: { optimizedResumeSeen: true } });
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+// Operator card events. All three need the owning client's token (an
+// operator's session carries one minted by Operations). See opsJobTiming.js.
+const opsTiming = createOpsTimingHandlers({ JobModel: AutoOptJobModel });
+app.patch("/api/jobs/:jobId/mark-resume-seen", LocalTokenValidator, opsTiming.resumeSeen);
+app.post("/api/jobs/:jobId/opened", LocalTokenValidator, opsTiming.opened);
+app.post("/downloaded", LocalTokenValidator, opsTiming.downloaded);
 
 // admin new dashboard routes
 app.post("/admin/setBaseResume", updateBaseResume);
@@ -687,7 +683,7 @@ app.delete("/admin/operations/:opId", removeOperationUser);
 app.get("/admin/list/users", listAllUsers);
 app.get("/admin/list/operations", listAllOperations);
 import UnassignResume from "./Controllers/Admin/UnassignResume.js";
-import { resumeDownloaded } from "./Controllers/resumeController.js";
+import { createOpsTimingHandlers } from "./Controllers/opsJobTiming.js";
 
 
 app.post("/admin/assign-resume-to-user", AssignResumeToUser); // keep existing
@@ -973,7 +969,6 @@ app.get('/flash-fill', async (req, res) => {
 
 })
 
-app.post("/downloaded", resumeDownloaded);
 
 //AI optimizer routes
 // app.post("/saveChangedSession", saveChangedSession);

@@ -93,6 +93,14 @@ export const JobSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  // When an operator started on this card, by the server clock. Written by
+  // Controllers/opsJobTiming.js; read by the clients-tracking Work time view.
+  opsTiming: {
+    firstOpenedAt: { type: Date },
+    openedBy: { type: String },
+    downloadedAt: { type: Date },
+    downloadedBy: { type: String },
+  },
   operatorName: {
     type: String,
     required: false,
