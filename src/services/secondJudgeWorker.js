@@ -6,21 +6,24 @@
 // scrapes the full visible text, and re-judges that text against the client
 // profile (LOCATION + FRESHNESS only).
 //
-// The two failure kinds are treated DIFFERENTLY, on purpose:
-//   • FRESHNESS (skipKind 'threshold') — the posting is closed / expired / stale.
-//     Nobody can apply to it, so there is nothing for an operator to decide: the
-//     job is moved to the Removed column ("removed by AI") IMMEDIATELY, carrying
-//     the reason.
-//   • LOCATION (skipKind 'location-mismatch') — judgement call (the client may
-//     still want a London role). The job is FLAGGED and KEPT; it shows up in the
-//     CRM "AI second-stage flags" queue and only an operator can remove it.
-// A pass or a skip never moves the job.
+// This stage FLAGS, it never removes. Both failure kinds end the same way: the
+// job keeps its column, secondJudge.status becomes 'failed' with the kind and
+// reason, and it shows up in the CRM "AI second-stage flags" queue where an
+// operator keeps or removes it (Controllers/ResolveSecondJudgeFlag.js):
+//   • FRESHNESS (skipKind 'threshold'): the posting looks closed / expired /
+//     stale. Shown to operators as "Posting looks closed".
+//   • LOCATION (skipKind 'location-mismatch'): judgement call (the client may
+//     still want a London role).
+// A pass or a skip never touches the job either.
 //
-// Removing on freshness needs TWO independent keys, because an LLM alone is not
+// (Until Dec 2026 a freshness failure moved the job to the Removed column as
+// "removed by AI". Jobs removed that way stay removed; nothing re-opens them.)
+//
+// Flagging on freshness needs TWO independent keys, because an LLM alone is not
 // trustworthy about dates: the grader must return skipKind 'threshold' AND the
 // scraped text must carry deterministic evidence (an explicit closed/expired
 // statement, or a parsed posted-date older than STALE_POSTING_DAYS). If the
-// grader says "expired" but the page shows no such evidence, we KEEP the job.
+// grader says "expired" but the page shows no such evidence, the job passes.
 //
 // Pattern mirrors autoOptimizationWorker.js: MongoDB polling (no Redis), atomic
 // claim, exponential backoff, stale-processing recovery. Failures to SCREEN
@@ -31,14 +34,15 @@
 //   pending    → queued by AddJob (extension jobs with a joblink)
 //   processing → claimed by this worker
 //   passed     → re-judged on real-site text, kept
-//   failed     → LOCATION mismatch → FLAGGED for operator review, job stays put
-//   reviewed   → flag resolved (operator keep/remove), or auto-removed as stale
+//   failed     → FLAGGED (location mismatch or closed posting), job stays put
+//                until an operator keeps or removes it
+//   reviewed   → flag resolved by an operator (keep/remove); older rows are
+//                also the stale postings this worker used to auto-remove
 //   skipped    → could not screen after retries (kept, fail-open)
 
 import { JobModel } from '../../Schema_Models/JobModel.js';
 import { recordAiUsage, AI_USAGE_SOURCES } from '../../Utils/aiUsage.js';
 import { ProfileModel } from '../../Schema_Models/ProfileModel.js';
-import { UserModel } from '../../Schema_Models/UserModel.js';
 import {
   STALE_POSTING_DAYS,
   buildSecondJudgeSystemPrompt,
@@ -75,12 +79,8 @@ const FRESHNESS_KIND = 'threshold';        // posting closed / expired / stale
 const LOCATION_KIND = 'location-mismatch'; // outside US / Canada / India, on-site
 const VALID_FLAGS = new Set([LOCATION_KIND, FRESHNESS_KIND]);
 
-// Auto-remove ONLY the freshness failures, and do it immediately: a closed or
-// expired posting cannot be applied to, so there is no operator decision to
-// make. Location mismatches are never auto-removed — they stay flagged for the
-// operator. Master switch for the removal half only (flagging always happens).
-const AUTO_REMOVE_ENABLED = process.env.SECOND_JUDGE_AUTO_REMOVE_ENABLED !== 'false';
-const AI_REMOVAL_STATUS = 'removed by AI'; // mirrors reconcileExclusionJobs.js → lands in Removed column
+// Operator-facing label for a freshness flag; the evidence follows it.
+const FRESHNESS_LABEL = 'Posting looks closed';
 // STALE_POSTING_DAYS (3) is imported, not read from the environment: it is the
 // deterministic half of the two-key freshness gate (freshnessEvidence), and the
 // grader's worked examples are generated from the very same constant, so the
@@ -121,10 +121,6 @@ let workerRunning = false;
 let pollTimer = null;
 let lastRecoverMs = 0;
 const RECOVER_EVERY_MS = 60 * 1000; // periodic stale-recovery cadence
-
-function nowIST() {
-  return new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
-}
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -352,8 +348,8 @@ export function stripRecommendedSections(text) {
   return full;
 }
 
-// freshnessEvidence — the DETERMINISTIC key for auto-removal. The grader's
-// 'threshold' verdict alone never removes a job; this must agree.
+// freshnessEvidence: the DETERMINISTIC key for a "Posting looks closed" flag.
+// The grader's 'threshold' verdict alone never flags a job; this must agree.
 // Exported for tests.
 export function freshnessEvidence(text) {
   if (CLOSED_POSTING_RX.test(text)) {
@@ -427,7 +423,8 @@ async function recoverStaleJobs() {
 // 2026" as "closed/expired"). Rather than trust those verdicts (or remove on
 // them), put the freshness-looking ones back in the queue: the fixed grader plus
 // the deterministic freshnessEvidence() gate then decides them correctly. Rows
-// that are genuinely closed get removed; false positives quietly pass and stay.
+// that are genuinely closed are flagged for an operator; false positives quietly
+// pass and stay.
 // Location flags are left untouched. Converges: a re-screen always writes a
 // skipKind, so a row can never be picked up twice.
 const LEGACY_FRESHNESS_REASON_RX = /\b(clos(?:ed|ing)|expired?|filled|no longer (?:accepting|available|open)|not accepting|stale|(?:posting|listing) is dated)\b/i;
@@ -694,10 +691,10 @@ async function judgeRealSite({ profile, job, scrapedText }) {
 
 // ─── Flag a mismatch (job stays put, operator decides) ───────────────
 // Records the FAILED verdict and nothing else: currentStatus / removal fields /
-// timeline are untouched, so the job keeps its column and simply shows up in the
-// CRM "AI second-stage flags" queue with its reason. This is the ONLY outcome for
-// a location mismatch — that call is a judgement the operator owns, never the AI.
-// (A stale posting also lands here when auto-removal is switched off.)
+// timeline are untouched and no removed counter moves, so the job keeps its
+// column and simply shows up in the CRM "AI second-stage flags" queue with its
+// reason. This is the ONLY outcome of a failed screen, location or freshness:
+// the call is the operator's, never the AI's.
 async function flagForMismatch(job, verdict, scrapedChars, kind = LOCATION_KIND) {
   const reason = (verdict.reason || 'Did not match client profile on the full posting').trim();
   await JobModel.findByIdAndUpdate(job._id, {
@@ -713,54 +710,15 @@ async function flagForMismatch(job, verdict, scrapedChars, kind = LOCATION_KIND)
   });
 }
 
-// ─── Remove a CLOSED / EXPIRED posting immediately ───────────────────
-// Mirrors reconcileExclusionJobs.js' AI-removal fields so the job lands in the
-// Removed column exactly like an exclusion removal. Reached only when BOTH keys
-// agree (grader skipKind='threshold' AND freshnessEvidence().stale).
-//
-// The filter re-checks currentStatus so a job an operator removed while we were
-// screening is not re-stamped, and its client's removedJobsCount not double-
-// counted. status:'reviewed' (not 'failed') keeps it out of the flag queue.
-async function removeForStalePosting(job, verdict, scrapedChars, why) {
-  const now = nowIST();
-  const reason = (verdict.reason || '').trim() || `Posting is no longer open — ${why}.`;
-  const secondJudge = {
-    'secondJudge.status': 'reviewed',
-    'secondJudge.skipKind': FRESHNESS_KIND,
-    'secondJudge.score': verdict.score,
-    'secondJudge.reason': reason,
-    'secondJudge.scrapedChars': scrapedChars,
-    'secondJudge.completedAt': new Date(),
-    'secondJudge.error': null,
-  };
-
-  const moved = await JobModel.findOneAndUpdate(
-    { _id: job._id, currentStatus: { $not: /^(deleted|removed)/i } },
-    {
-      $set: {
-        currentStatus: AI_REMOVAL_STATUS,
-        updatedAt: now,
-        removalReason: reason,
-        removalDate: now,
-        removedBy: 'AI',
-        ...secondJudge,
-      },
-      $push: { timeline: AI_REMOVAL_STATUS },
-    },
-    { new: true }
-  ).lean();
-
-  if (!moved) {
-    // Already removed by an operator / another pass — just record the verdict.
-    await JobModel.findByIdAndUpdate(job._id, { $set: secondJudge });
-    return false;
-  }
-  if (job.userID) {
-    await UserModel.findOneAndUpdate({ email: job.userID }, { $inc: { removedJobsCount: 1 } }).catch((e) =>
-      console.warn(`[SecondJudge] removedJobsCount inc failed for ${job.userID}:`, e.message)
-    );
-  }
-  return true;
+// ─── Flag a CLOSED / EXPIRED posting ─────────────────────────────────
+// Reached only when BOTH keys agree (grader skipKind='threshold' AND
+// freshnessEvidence().stale). Flags exactly like a location mismatch; the
+// reason leads with "Posting looks closed" so the operator sees the kind
+// before the detail.
+async function flagStalePosting(job, verdict, scrapedChars, why) {
+  const detail = (verdict.reason || '').trim() || `${why}.`;
+  const reason = detail.toLowerCase().startsWith(FRESHNESS_LABEL.toLowerCase()) ? detail : `${FRESHNESS_LABEL}: ${detail}`;
+  await flagForMismatch(job, { ...verdict, reason }, scrapedChars, FRESHNESS_KIND);
 }
 
 // ─── Keep a job that passed the second judge ─────────────────────────
@@ -883,10 +841,11 @@ async function processJob(job) {
     return;
   }
 
-  // Step 4a: FRESHNESS → remove immediately, but only on two independent keys.
-  // The grader said "expired"; the page must also SHOW it (explicit closed
-  // wording, or a posted-date past the freshness limit). An LLM has no reliable
-  // sense of "now", so its date verdict alone must never delete a live job.
+  // Step 4a: FRESHNESS → flag, but only on two independent keys. The grader
+  // said "expired"; the page must also SHOW it (explicit closed wording, or a
+  // posted-date past the freshness limit). An LLM has no reliable sense of
+  // "now", so its date verdict alone must never even flag a live job. The
+  // operator keeps or removes it.
   if (verdict.skipKind === FRESHNESS_KIND) {
     const evidence = freshnessEvidence(text);
     if (!evidence.stale) {
@@ -905,13 +864,8 @@ async function processJob(job) {
       console.log(`${tag} KEPT (freshness verdict vetoed — no closed signal, posted age ${evidence.age ?? 'unknown'}d)`);
       return;
     }
-    if (!AUTO_REMOVE_ENABLED) {
-      await flagForMismatch(job, verdict, text.length, FRESHNESS_KIND);
-      console.log(`${tag} FLAGGED stale (auto-remove disabled) — ${evidence.why}`);
-      return;
-    }
-    const removed = await removeForStalePosting(job, verdict, text.length, evidence.why);
-    console.log(`${tag} ${removed ? `AUTO-REMOVED (stale posting) — ${evidence.why}` : 'stale, but already removed — verdict recorded'}`);
+    await flagStalePosting(job, verdict, text.length, evidence.why);
+    console.log(`${tag} FLAGGED posting looks closed (kept, operator review): ${evidence.why}`);
     return;
   }
 
@@ -983,7 +937,7 @@ export function startSecondJudgeWorker() {
   console.log('[SecondJudge] Starting second-stage screening worker');
   console.log(`[SecondJudge] Config: poll=${POLL_INTERVAL_MS}ms, concurrency=${CONCURRENCY}, maxAttempts=${MAX_ATTEMPTS}, threshold=${THRESHOLD}, model=${OPENAI_MODEL}`);
   console.log(
-    `[SecondJudge] Auto-remove: ${AUTO_REMOVE_ENABLED ? `on — CLOSED/EXPIRED postings only (>${STALE_POSTING_DAYS}d or explicit notice) → "${AI_REMOVAL_STATUS}"` : 'off'}; location mismatches are always flagged, never removed`
+    `[SecondJudge] Flag-only: closed/expired postings (>${STALE_POSTING_DAYS}d or explicit notice) and location mismatches are flagged for an operator, never removed`
   );
   console.log(`[SecondJudge] Scraper: ${SCRAPER_BASE_URL}${SCRAPER_EXTRACT_PATH}<url>`);
 
@@ -1024,8 +978,11 @@ export function getSecondJudgeStatus() {
       threshold: THRESHOLD,
       model: OPENAI_MODEL,
       scraper: `${SCRAPER_BASE_URL}${SCRAPER_EXTRACT_PATH}`,
-      autoRemove: AUTO_REMOVE_ENABLED ? 'stale-postings-only' : 'off',
+      autoRemove: 'off', // flag-only: an operator removes
       staleAfterDays: STALE_POSTING_DAYS,
     },
   };
 }
+
+// Test hook: run one already-claimed job through the screen. Not used in production.
+export const __test = { processJob };
