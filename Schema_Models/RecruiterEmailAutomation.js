@@ -7,7 +7,8 @@ const recruiterEmailAutomationSchema = new mongoose.Schema(
     template: { type: mongoose.Schema.Types.ObjectId, ref: "RecruiterEmailTemplate", required: true },
     dailyLimit: { type: Number, required: true },
     enabled: { type: Boolean, default: true },
-    // When true, this user bypasses the 200-application pipeline threshold and
+    // When true, this user bypasses the minimum-applications threshold
+    // (EXECUTIVE_AUTOMATION_THRESHOLD in Controllers/GmailRouter.js) and
     // recruiter emails are sent regardless of how many jobs they've applied to.
     // Defaults to true so new users are never silently blocked by the threshold.
     skipThreshold: { type: Boolean, default: true },

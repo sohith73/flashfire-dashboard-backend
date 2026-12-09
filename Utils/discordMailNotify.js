@@ -517,9 +517,67 @@ export function buildUsefulMailEmbed(a = {}) {
   };
 }
 
-/** One message per hiring update. See buildUsefulMailEmbed for the shape. */
+/**
+ * The public #client-interview-updates channel. Everyone in the server can read
+ * it, so it only ever gets a verified interview or offer, and the card leaves
+ * out the sender address, the subject and the job source.
+ */
+export function interviewUpdatesWebhook(env = process.env) {
+  return String(env.CLIENT_INTERVIEW_UPDATES_DISCORD_WEBHOOK || "").trim();
+}
+
+const PUBLIC_CATEGORIES = new Set(["interview", "offer"]);
+
+/** True when a hiring update belongs in the public channel. */
+export function isPublicMilestone(a = {}) {
+  const rawCategory = String(a.category || "");
+  if (a.unverified === true || /unverified/i.test(rawCategory)) return false;
+  return PUBLIC_CATEGORIES.has(rawCategory.split(/\s/)[0].toLowerCase());
+}
+
+/** The public card: who, what, company and role. Pure, for the tests. */
+export function buildPublicMilestoneEmbed(a = {}) {
+  const category = String(a.category || "").split(/\s/)[0].toLowerCase();
+  const meta = USEFUL_META[category] || USEFUL_META.interview;
+  // Callers fall back to the client's email when the name is missing. An
+  // address never goes in a public channel.
+  const name = String(a.clientName || "").trim();
+  const who = name && !name.includes("@") ? name : "A Flashfire client";
+  const company = a.job?.companyName || a.company || "";
+  const role = a.job?.jobTitle || a.role || "";
+  const fromCompany = company ? ` from **${company}**` : "";
+  const forRole = role ? ` for **${role}**` : "";
+  return {
+    title: truncate(`${meta.emoji} ${meta.label} · ${who}`, LIMIT.title),
+    color: meta.color,
+    description: truncate(`**${who}** got ${meta.phrase}${fromCompany}${forRole}.`, LIMIT.description),
+    fields: [{ name: "Received", value: a.receivedAt ? discordTimestamp(a.receivedAt, "R") : "Unknown", inline: true }],
+    timestamp: a.receivedAt ? new Date(a.receivedAt).toISOString() : new Date().toISOString(),
+    footer: { text: "Flashfire · Client wins" }
+  };
+}
+
+/**
+ * One message per hiring update. See buildUsefulMailEmbed for the shape.
+ *
+ * A verified interview or offer is also posted to the public channel, but only
+ * after the ops post succeeds: a failed ops post is retried by the caller, and
+ * posting the public card before that would post it once per retry. Both
+ * callers dedupe per outcome and stamp discordPostedAt, so the public channel
+ * gets one card per interview or offer. A failed public post is logged and not
+ * retried; it never fails the ops result.
+ */
 export async function notifyUsefulMailLine(a = {}) {
-  return postToWebhook(MAIL_WEBHOOK, { embeds: [buildUsefulMailEmbed(a)], allowed_mentions: { parse: [] } });
+  const result = await postToWebhook(MAIL_WEBHOOK, { embeds: [buildUsefulMailEmbed(a)], allowed_mentions: { parse: [] } });
+  const publicHook = interviewUpdatesWebhook();
+  if (result.ok && publicHook && isPublicMilestone(a)) {
+    const pub = await postToWebhook(publicHook, { embeds: [buildPublicMilestoneEmbed(a)], allowed_mentions: { parse: [] } });
+    if (!pub.ok) {
+      console.warn(`[discord] client-interview-updates post failed for ${a.clientEmail || a.clientName || "unknown"}: ${pub.error}`);
+    }
+    return { ...result, publicPosted: pub.ok };
+  }
+  return { ...result, publicPosted: false };
 }
 
 /**
