@@ -20,10 +20,14 @@ import { ensureAiTemplateForOwner, refreshStaleEducationClaims } from "./Recruit
 import { isRecruiterSendDay, weekendSkipReason, weekdayName, RECRUITER_SEND_TIMEZONE } from "../Utils/businessDays.js";
 import { getActiveUnpausedEmailSet, isClientActiveUnpaused } from "../Schema_Models/ClientPaymentLookup.js";
 
-const EXECUTIVE_AUTOMATION_THRESHOLD = 200;
-// Counts a job toward the threshold if it is in any "active pipeline" status:
-// saved, applied, or interviewing. Excludes removed / rejected / offer.
-const PIPELINE_STATUS_RE = /^(saved|applied|interview)/i;
+// Recruiter cold email starts once a client has this many real applications
+// and a connected mailbox. It used to be 200, which kept new clients waiting
+// weeks for outreach that helps most at the start of a search.
+const EXECUTIVE_AUTOMATION_THRESHOLD = 5;
+// Counts a job as an application once it has been applied to: applied,
+// interviewing or offer. Saved cards are not applications yet; removed and
+// rejected cards are left out.
+const PIPELINE_STATUS_RE = /^(applied|interview|offer)/i;
 function pipelineCountFilter(userEmail) {
   return {
     userID: userEmail,
@@ -462,9 +466,10 @@ router.post("/automation/config/get", async (req, res) => {
       .populate("group")
       .populate("template");
     if (!doc) {
-      return res.json({ config: null });
+      return res.json({ config: null, applicationThreshold: EXECUTIVE_AUTOMATION_THRESHOLD });
     }
     res.json({
+      applicationThreshold: EXECUTIVE_AUTOMATION_THRESHOLD,
       config: {
         id: String(doc._id),
         ownerEmail: doc.ownerEmail,
@@ -489,7 +494,7 @@ router.patch("/automation/config", async (req, res) => {
       return res.status(400).json({ error: "ownerEmail is required" });
     }
     // Only update the fields actually provided so the enabled toggle and the
-    // "Skip 200 limit" toggle can be flipped independently.
+    // "skip the application minimum" toggle can be flipped independently.
     const updates = {};
     if (typeof enabled !== "undefined") updates.enabled = !!enabled;
     if (typeof skipThreshold !== "undefined") updates.skipThreshold = !!skipThreshold;
@@ -594,7 +599,7 @@ router.post("/automation/run-now", async (req, res) => {
       missing_group_template: "Select a recruiter group and a template, then save settings first.",
       no_user: "User not found.",
       not_executive: "User is not on the Executive plan.",
-      below_threshold: `User hasn't reached ${EXECUTIVE_AUTOMATION_THRESHOLD} applications. Turn on "Skip 200 limit" to send anyway.`,
+      below_threshold: `User has fewer than ${EXECUTIVE_AUTOMATION_THRESHOLD} applications. Turn on the skip toggle to send anyway.`,
       no_emails: "The selected recruiter group has no emails.",
       no_recipients: "No new recipients available to send to.",
       no_gmail: "No Gmail account is connected for this user.",
@@ -895,6 +900,11 @@ async function runAiTemplatePrePass() {
       const email = (u.email || "").toLowerCase();
       if (!email) continue;
       if (!activeSet.has(email)) continue;
+      // Nothing can be sent without a connected mailbox, so do not spend a GPT
+      // call on a template before the client connects Gmail. The night they
+      // connect, this pass builds the template and the send loop below it
+      // sends the first batch.
+      if (!(await ownerHasMailbox(email))) continue;
       const count = await JobModel.countDocuments(pipelineCountFilter(email));
       if (count < EXECUTIVE_AUTOMATION_THRESHOLD) continue;
 
