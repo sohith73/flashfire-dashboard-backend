@@ -519,14 +519,15 @@ export function buildUsefulMailEmbed(a = {}) {
 
 /**
  * The public #client-interview-updates channel. Everyone in the server can read
- * it, so it only ever gets a verified interview or offer, and the card leaves
- * out the sender address, the subject and the job source.
+ * it. It gets every verified interview, assessment and offer, with the
+ * company, role and sender so the team can see who it came from. The subject,
+ * the job source and the client's own email stay out.
  */
 export function interviewUpdatesWebhook(env = process.env) {
   return String(env.CLIENT_INTERVIEW_UPDATES_DISCORD_WEBHOOK || "").trim();
 }
 
-const PUBLIC_CATEGORIES = new Set(["interview", "offer"]);
+const PUBLIC_CATEGORIES = new Set(["interview", "assessment", "offer"]);
 
 /** True when a hiring update belongs in the public channel. */
 export function isPublicMilestone(a = {}) {
@@ -535,12 +536,12 @@ export function isPublicMilestone(a = {}) {
   return PUBLIC_CATEGORIES.has(rawCategory.split(/\s/)[0].toLowerCase());
 }
 
-/** The public card: who, what, company and role. Pure, for the tests. */
+/** The public card: who, what, company, role and sender. Pure, for the tests. */
 export function buildPublicMilestoneEmbed(a = {}) {
   const category = String(a.category || "").split(/\s/)[0].toLowerCase();
   const meta = USEFUL_META[category] || USEFUL_META.interview;
-  // Callers fall back to the client's email when the name is missing. An
-  // address never goes in a public channel.
+  // Callers fall back to the client's email when the name is missing. The
+  // client's own address never goes in a public channel; the sender's does.
   const name = String(a.clientName || "").trim();
   const who = name && !name.includes("@") ? name : "A Flashfire client";
   const company = a.job?.companyName || a.company || "";
@@ -551,7 +552,14 @@ export function buildPublicMilestoneEmbed(a = {}) {
     title: truncate(`${meta.emoji} ${meta.label} · ${who}`, LIMIT.title),
     color: meta.color,
     description: truncate(`**${who}** got ${meta.phrase}${fromCompany}${forRole}.`, LIMIT.description),
-    fields: [{ name: "Received", value: a.receivedAt ? discordTimestamp(a.receivedAt, "R") : "Unknown", inline: true }],
+    fields: [
+      ...(company ? [{ name: "Company", value: truncate(company, LIMIT.fieldValue), inline: true }] : []),
+      ...(role ? [{ name: "Role", value: truncate(role, LIMIT.fieldValue), inline: true }] : []),
+      // The AI check does not always find the company; the sender always
+      // shows where the mail came from.
+      { name: "From", value: truncate(senderLabel(a.from), LIMIT.fieldValue), inline: false },
+      { name: "Received", value: a.receivedAt ? discordTimestamp(a.receivedAt, "R") : "Unknown", inline: true }
+    ],
     timestamp: a.receivedAt ? new Date(a.receivedAt).toISOString() : new Date().toISOString(),
     footer: { text: "Flashfire · Client wins" }
   };
