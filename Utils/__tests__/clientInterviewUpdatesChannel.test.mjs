@@ -1,6 +1,7 @@
 // The public #client-interview-updates channel gets one card per verified
-// interview or offer, and nothing else. Everyone in the server reads it, so the
-// card carries no sender address, subject or client email.
+// interview, assessment or offer, and nothing else. Everyone in the server
+// reads it, so the card shows company, role and sender but never the subject
+// or the client's own email.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -34,10 +35,10 @@ const interview = {
   company: "Acme", role: "Data Analyst"
 };
 
-test("only verified interviews and offers are public", () => {
+test("only verified interviews, assessments and offers are public", () => {
   assert.equal(isPublicMilestone({ category: "interview" }), true);
   assert.equal(isPublicMilestone({ category: "offer" }), true);
-  assert.equal(isPublicMilestone({ category: "assessment" }), false);
+  assert.equal(isPublicMilestone({ category: "assessment" }), true);
   assert.equal(isPublicMilestone({ category: "rejection" }), false);
   assert.equal(isPublicMilestone({ category: "interview", unverified: true }), false);
   assert.equal(isPublicMilestone({ category: "interview (unverified, check manually)" }), false);
@@ -59,23 +60,29 @@ test("an interview goes to ops and then to the public channel", async () => {
     const card = sent[1].body.embeds[0];
     assert.equal(card.title, "🎉 Interview · Asha Rao");
     assert.equal(card.description, "**Asha Rao** got an interview invite from **Acme** for **Data Analyst**.");
+    const f = Object.fromEntries(card.fields.map((x) => [x.name, x.value]));
+    assert.equal(f.Company, "Acme");
+    assert.equal(f.Role, "Data Analyst");
+    assert.equal(f.From, "Acme Talent (talent@acme.com)");
     const text = JSON.stringify(card);
-    assert.doesNotMatch(text, /talent@acme\.com|asha@example\.com|Interview with Acme/);
+    assert.doesNotMatch(text, /asha@example\.com|Interview with Acme/);
   } finally {
     delete process.env.CLIENT_INTERVIEW_UPDATES_DISCORD_WEBHOOK;
   }
 });
 
-test("an offer is public too; an assessment and an unverified interview are not", async () => {
+test("offers and assessments are public too; an unverified interview and a rejection are not", async () => {
   process.env.CLIENT_INTERVIEW_UPDATES_DISCORD_WEBHOOK = PUBLIC;
   try {
     const { sent } = await capture(async () => {
       await notifyUsefulMailLine({ ...interview, category: "offer" });
       await notifyUsefulMailLine({ ...interview, category: "assessment" });
       await notifyUsefulMailLine({ ...interview, unverified: true });
+      await notifyUsefulMailLine({ ...interview, category: "rejection" });
     });
-    assert.deepEqual(sent.map((s) => s.url), [OPS, PUBLIC, OPS, OPS]);
+    assert.deepEqual(sent.map((s) => s.url), [OPS, PUBLIC, OPS, PUBLIC, OPS, OPS]);
     assert.equal(sent[1].body.embeds[0].title, "🏆 Offer · Asha Rao");
+    assert.equal(sent[3].body.embeds[0].title, "📝 Assessment · Asha Rao");
   } finally {
     delete process.env.CLIENT_INTERVIEW_UPDATES_DISCORD_WEBHOOK;
   }
@@ -111,5 +118,16 @@ test("without the env var only ops gets the card", async () => {
 test("a client email never stands in for the name on the public card", () => {
   const card = buildPublicMilestoneEmbed({ ...interview, clientName: "asha@example.com" });
   assert.equal(card.title, "🎉 Interview · A Flashfire client");
-  assert.doesNotMatch(JSON.stringify(card), /@/);
+  assert.doesNotMatch(JSON.stringify(card), /asha@example\.com/);
+});
+
+test("with no company found, the sender still says who it came from", () => {
+  const card = buildPublicMilestoneEmbed({
+    clientName: "Naman Kothari", category: "interview", receivedAt: new Date(),
+    from: "HighVolumeCampaigns <noreply@talogytech.com>"
+  });
+  assert.equal(card.description, "**Naman Kothari** got an interview invite.");
+  const f = Object.fromEntries(card.fields.map((x) => [x.name, x.value]));
+  assert.equal(f.Company, undefined);
+  assert.equal(f.From, "HighVolumeCampaigns (noreply@talogytech.com)");
 });
