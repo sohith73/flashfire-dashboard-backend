@@ -93,6 +93,9 @@ import { getClientOperations, updateClientOperations, checkLockPeriod } from "./
 import { reconcileExclusionJobsHandler } from "./Controllers/operations/reconcileExclusionJobs.js";
 import { queueAutoOptimizeSavedJobs } from "./Controllers/operations/QueueAutoOptimizeSavedJobs.js";
 import requireOpsKey from "./Middlewares/RequireOpsKey.js";
+import requireAgentKey from "./Middlewares/RequireAgentKey.js";
+import { claimAiResumeJob, submitAiResumeResult, failAiResumeJob } from "./Controllers/AiResumeAgent.js";
+import { getAiResumeOverview, getAiResumeConfigForOps, putAiResumeConfigForOps } from "./Controllers/AiResumeOps.js";
 import {
   getClientReminderConfig,
   updateClientReminderConfig,
@@ -251,6 +254,16 @@ app.get("/autopilot/workers/:slug/glassdoor-login", requireOpsKey, getWorkerGlas
 app.put("/autopilot/workers/:slug/glassdoor-login", requireOpsKey, putWorkerGlassdoorLogin);
 app.get("/autopilot/assignments", requireOpsKey, listAutopilotAssignments);
 app.put("/autopilot/assignments", requireOpsKey, setAutopilotAssignments);
+// AI resume optimization per client: engine (gemini worker, or a claude /
+// codex agent session) and the client's own prompt. The agent routes take the
+// agent key, never the ops key, because that key is pasted into agent
+// sessions. See Controllers/AiResumeAgent.js and Controllers/AiResumeOps.js.
+app.post("/ai-resume/agent/claim", requireAgentKey, claimAiResumeJob);
+app.post("/ai-resume/agent/jobs/:id/result", requireAgentKey, submitAiResumeResult);
+app.post("/ai-resume/agent/jobs/:id/fail", requireAgentKey, failAiResumeJob);
+app.get("/ops/ai-resume/overview", requireOpsKey, getAiResumeOverview);
+app.get("/ops/ai-resume/config/:email", requireOpsKey, getAiResumeConfigForOps);
+app.put("/ops/ai-resume/config/:email", requireOpsKey, putAiResumeConfigForOps);
 app.get("/api/dashboard-managers", getDashboardManagers);
 app.get("/sync/managers", syncDashboardManagers);
 app.post("/refresh-token", RefreshToken);

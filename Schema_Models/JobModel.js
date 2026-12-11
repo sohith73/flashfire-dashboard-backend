@@ -273,6 +273,12 @@ export const JobSchema = new mongoose.Schema({
       type: String,
       enum: ['r2', 'mongodb', 'legacy'],
       default: 'legacy'
+    },
+    // Which engine wrote this copy: 'gemini', 'claude' or 'codex'. Empty on
+    // copies saved before engines existed and on manual saves.
+    engine: {
+      type: String,
+      default: ''
     }
   },
   // Whether the optimized resume has been viewed by operations
@@ -289,7 +295,13 @@ export const JobSchema = new mongoose.Schema({
     completedAt: { type: Date, default: null },
     lastFailedAt: { type: Date, default: null },
     retryAfter: { type: Date, default: null },
-    error: { type: String, default: null }
+    error: { type: String, default: null },
+    // Engine that holds or last held this job ('gemini', 'claude', 'codex').
+    engine: { type: String, default: '' },
+    // Agent jobs only (Controllers/AiResumeAgent.js): the agent's own label
+    // and when its claim runs out. An expired lease goes back to 'pending'.
+    claimedBy: { type: String, default: '' },
+    leaseUntil: { type: Date, default: null }
   },
   // Cover letter tailored to this card from the client's base letter
   // (Executive only). The paragraphs live in R2 at dataKey
@@ -378,6 +390,10 @@ JobSchema.index({ userID: 1, joblinkKey: 1 });
 JobSchema.index({ joblinkKey: 1 });
 // Index for auto-optimization worker polling
 JobSchema.index({ 'autoOptimization.status': 1, 'autoOptimization.retryAfter': 1, _id: 1 });
+// AI Resume tab (GET /ops/ai-resume/overview) counts each client's resumes
+// finished today. Without this the count walks every completed job (236k on
+// 11 Dec 2026, about 3.3 s); with it, only today's.
+JobSchema.index({ 'autoOptimization.status': 1, 'autoOptimization.completedAt': 1 });
 // Index for the cover letter queue claim (same worker, after resume jobs)
 JobSchema.index({ 'coverLetterOptimization.status': 1, 'coverLetterOptimization.retryAfter': 1, _id: 1 });
 // Index for second-judge worker polling

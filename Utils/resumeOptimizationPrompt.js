@@ -64,3 +64,33 @@ export function buildResumeOptimizationInstructionPrompt(jobDescriptionHtml) {
   }
   return `${RESUME_OPTIMIZATION_BASE_PROMPT}${INDIA_CONTEXT_INSTRUCTION}`;
 }
+
+export const CLIENT_INSTRUCTIONS_HEADING =
+  "Client-specific instructions (follow these unless they conflict with the rules above):";
+
+/**
+ * The house rules, then the client's own prompt when they have one (from
+ * airesumeconfigs, set in the AI Resume ops page). Pure, so the worker and
+ * tests compose it the same way.
+ * @param {string | null | undefined} jobDescriptionHtml
+ * @param {string | null | undefined} clientPrompt
+ * @returns {string}
+ */
+export function buildClientAwareInstructionPrompt(jobDescriptionHtml, clientPrompt) {
+  const base = buildResumeOptimizationInstructionPrompt(jobDescriptionHtml);
+  const extra = typeof clientPrompt === "string" ? clientPrompt.trim() : "";
+  if (!extra) return base;
+  return `${base}\n\n${CLIENT_INSTRUCTIONS_HEADING}\n${extra}\n\n`;
+}
+
+/**
+ * The job_description field sent to optimize-with-gemini: instructions, then
+ * the job description itself. Without a client prompt this is byte for byte
+ * what the worker always sent.
+ * @param {string | null | undefined} jobDescriptionHtml
+ * @param {string | null | undefined} clientPrompt
+ * @returns {string}
+ */
+export function composeOptimizationJobDescription(jobDescriptionHtml, clientPrompt) {
+  return buildClientAwareInstructionPrompt(jobDescriptionHtml, clientPrompt) + (jobDescriptionHtml ?? "");
+}
