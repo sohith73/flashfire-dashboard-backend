@@ -4,14 +4,17 @@
 //
 // One ClientReminderConfig document per client (Schema_Models/ClientReminderConfig.js),
 // one row per catalogue item (Utils/reminderItems.js). Every five minutes this
-// worker walks the configs of active, unpaused clients that have at least one
-// enabled item, asks the pure scheduling functions below whether each
-// row is due, and hands the due ones to deliverReminder().
+// worker walks the configs of every client that has at least one enabled item,
+// asks the pure scheduling functions below whether each row is due, and hands
+// the due ones to deliverReminder(). The daily summary (allClients) goes to
+// paused and inactive clients too; every other item runs for active, unpaused
+// clients only.
 //
 // THE PRODUCT RULE that shapes everything here: an activity-gated report with
-// nothing to report is NOT sent. Zero jobs added and zero applications means
-// the client hears nothing. Silence beats an empty digest, and decideDelivery()
-// is the single place that decision lives.
+// nothing to report is NOT sent. The daily summary needs at least 5 roles
+// added or 5 applications that day; below both, the client hears nothing.
+// Silence beats an empty digest, and decideDelivery() is the single place that
+// decision lives.
 //
 // Design notes worth reading before changing anything:
 //
@@ -67,7 +70,7 @@ import {
 } from "../../Utils/clientActivityStats.js";
 import { renderReminderEmail } from "../../Utils/reminderTemplates.js";
 import { sendViaSmtp, isSmtpConfigured } from "../../Utils/smtpSender.js";
-import { resolvePaymentEmail, getActiveUnpausedClients } from "../../Schema_Models/ClientPaymentLookup.js";
+import { resolvePaymentEmail, getActiveUnpausedClients, getAllClients } from "../../Schema_Models/ClientPaymentLookup.js";
 import { ReminderDelivery } from "../../Schema_Models/ReminderDelivery.js";
 import { unsubscribeHeaders, UNSUB_STREAMS } from "../../Utils/unsubscribe.js";
 import { isClientMailOffDay, CLIENT_MAIL_HOLD_REASON } from "../../Utils/clientMailDays.js";
@@ -481,7 +484,16 @@ export function decideDelivery({ meta, item, stats, lifetime, inactivityDays, da
     // Gate on the number the report actually prints. See `gateOn` in
     // Utils/reminderItems.js for why "any" is not good enough for an item
     // whose subject line carries a single figure.
-    if (meta.gateOn === "added") {
+    if (meta.gateOn === "either") {
+      const added = Number(st.addedCount) || 0;
+      const applied = Number(st.appliedCount) || 0;
+      if (added <= 0 && applied <= 0) return { shouldSend: false, reason: "nothing_added" };
+      const minAdded = Number(meta.minAdded) || 0;
+      const minApplied = Number(meta.minApplied) || 0;
+      if (added < minAdded && applied < minApplied) {
+        return { shouldSend: false, reason: "below_minimum", extra: { added, applied, minAdded, minApplied } };
+      }
+    } else if (meta.gateOn === "added") {
       const added = Number(st.addedCount) || 0;
       const applied = Number(st.appliedCount) || 0;
       if (added <= 0) return { shouldSend: false, reason: "nothing_added" };
@@ -583,7 +595,11 @@ async function resolveDestinationEmail(config) {
  * either: force is the "prove the template works" button, and consuming the
  * period to prove it would cost the client the real message.
  */
-async function persistOutcome({ clientEmail, clientName = "", itemKey, periodKey, writePeriodKey, result, sentAt }) {
+// logHistory false records only the period key and status on the config: no
+// history row and no ReminderDelivery row. Used for the nightly skip of a
+// paused or inactive client, so ~330 dormant clients do not fill the
+// Notifications log with "none added" every night.
+async function persistOutcome({ clientEmail, clientName = "", itemKey, periodKey, writePeriodKey, result, sentAt, logHistory = true }) {
   const historyRow = {
     at: sentAt || new Date(),
     itemKey,
@@ -630,7 +646,7 @@ async function persistOutcome({ clientEmail, clientName = "", itemKey, periodKey
         // $position: 0 prepends, $slice: 50 then keeps the FIRST fifty, i.e.
         // the newest fifty. Mongo enforces the cap server-side, so concurrent
         // pushes cannot grow the array past it.
-        $push: { history: { $each: [historyRow], $position: 0, $slice: HISTORY_LIMIT } }
+        ...(logHistory && { $push: { history: { $each: [historyRow], $position: 0, $slice: HISTORY_LIMIT } } })
       },
       { arrayFilters: [{ "it.key": itemKey }] }
     );
@@ -649,6 +665,7 @@ async function persistOutcome({ clientEmail, clientName = "", itemKey, periodKey
 
   // The audit trail the Operations history pages through. Separate from the
   // config write above so a failure in one never loses the other.
+  if (!logHistory) return;
   try {
     await ReminderDelivery.create({
       ...historyRow,
@@ -672,6 +689,7 @@ async function persistOutcome({ clientEmail, clientName = "", itemKey, periodKey
  * @param {string} a.itemKey
  * @param {string} [a.trigger]          'cron' | 'manual' | anything the caller wants in the audit row
  * @param {boolean} [a.force]           bypass the empty-skip decision only
+ * @param {boolean} [a.quietSkip]       a skip is recorded on the config only, not in the history logs
  * @param {object|null} [a.channelsOverride]  {email} for a one-off test send
  * @param {Date} [a.now]
  * @returns {Promise<{status:string, reason:string, email:object, stats:object, periodKey:string, subject:string}>}
@@ -683,6 +701,7 @@ export async function deliverReminder({
   trigger = "cron",
   force = false,
   channelsOverride = null,
+  quietSkip = false,
   now = new Date()
 } = {}) {
   const key = String(itemKey || "");
@@ -775,7 +794,8 @@ export async function deliverReminder({
       periodKey,
       writePeriodKey: consumesPeriod,
       result: out,
-      sentAt: now
+      sentAt: now,
+      logHistory: !quietSkip
     });
     return out;
   }
@@ -895,9 +915,9 @@ export async function deliverReminder({
  * @returns {Promise<{evaluated:number, sent:number, skipped:number, failed:number}>}
  */
 /**
- * Give every active, unpaused client a reminder config with the catalogue
+ * Give every client in the list a reminder config with the catalogue
  * defaults (daily summary on, 21:30 IST, by email), so the daily
- * summary reaches every active client and not only the ones an operator
+ * summary reaches every client and not only the ones an operator
  * happened to open in Operations > Reminders. Until 2026-11-13 only 9 of 79
  * active clients had a config, and the tick below never sees a client
  * without one.
@@ -959,28 +979,28 @@ export async function ensureActiveClientConfigs({
 export async function runReminderTick({ now = new Date() } = {}) {
   const summary = { evaluated: 0, sent: 0, skipped: 0, failed: 0 };
 
-  // Reminders go to active, unpaused clients only. Pausing a client or
-  // marking them inactive in clients-tracking stops their mail on the next
-  // tick, and marking them active (unpaused) starts it, with no operator
-  // visiting Operations > Reminders.
-  let active = [];
+  // Every client is walked. Items marked allClients (the daily summary) go to
+  // paused and inactive clients too; every other item, including the team's
+  // internal alert, still runs only for active, unpaused clients.
+  let clients = [];
   try {
-    active = (await getActiveUnpausedClients()).filter((c) => EMAIL_RE.test(c.email));
+    clients = (await getAllClients()).filter((c) => EMAIL_RE.test(c.email));
   } catch (err) {
-    console.error(`${LOG} active client lookup failed:`, err?.message || err);
+    console.error(`${LOG} client lookup failed:`, err?.message || err);
     return summary;
   }
-  if (active.length === 0) return summary;
+  if (clients.length === 0) return summary;
+  const live = new Set(clients.filter((c) => c.live).map((c) => c.email));
 
-  // Before the query, so a client who just became active is in this pass.
-  await ensureActiveClientConfigs({ active });
+  // Before the query, so a new client is in this pass.
+  await ensureActiveClientConfigs({ active: clients });
 
   let configs = [];
   try {
     // Channel checks happen in memory after mergeWithDefaults, which also
     // reads legacy Mattermost-only rows as email-on.
     configs = await ClientReminderConfig.find({
-      clientEmail: { $in: active.map((c) => c.email) },
+      clientEmail: { $in: clients.map((c) => c.email) },
       items: { $elemMatch: { enabled: true } }
     })
       .lean();
@@ -988,6 +1008,15 @@ export async function runReminderTick({ now = new Date() } = {}) {
     console.error(`${LOG} config query failed:`, err?.message || err);
     return summary;
   }
+
+  // Live clients first. Each tick handles at most MAX_SENDS_PER_TICK due
+  // items, and at 21:30 about 330 paused or inactive clients are due too;
+  // without this a live client could wait several ticks behind dormant ones.
+  configs.sort(
+    (x, y) =>
+      Number(live.has(String(y.clientEmail || "").toLowerCase())) -
+      Number(live.has(String(x.clientEmail || "").toLowerCase()))
+  );
 
   let deliveries = 0;
 
@@ -1006,6 +1035,7 @@ export async function runReminderTick({ now = new Date() } = {}) {
         const item = merged.items.find((i) => i.key === meta.key);
         if (!item || item.enabled !== true) continue;
         if (!hasEnabledChannel(item.channels)) continue;
+        if (meta.allClients !== true && !live.has(String(merged.clientEmail).toLowerCase())) continue;
         // Sunday: client items wait for Monday; the team's own alert still runs.
         if (!meta.internal && isClientMailOffDay(now)) continue;
 
@@ -1032,7 +1062,10 @@ export async function runReminderTick({ now = new Date() } = {}) {
         if (!due) continue;
 
         deliveries += 1;
-        const res = await deliverReminder({ config: raw, itemKey: meta.key, trigger, now });
+        // A paused or inactive client's skip is not logged: on most nights
+        // nothing happened on those accounts, and the log is for live ones.
+        const isLive = live.has(String(merged.clientEmail).toLowerCase());
+        const res = await deliverReminder({ config: raw, itemKey: meta.key, trigger, now, quietSkip: !isLive });
         if (res.status === "sent") summary.sent += 1;
         else if (res.status === "failed") summary.failed += 1;
         else summary.skipped += 1;

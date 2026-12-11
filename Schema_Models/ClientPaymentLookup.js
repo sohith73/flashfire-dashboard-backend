@@ -95,6 +95,28 @@ export async function getActiveUnpausedClients() {
     .filter((c) => c.email);
 }
 
+/**
+ * Every client with a login email, whatever their status, each flagged with
+ * whether they are active and unpaused. The daily summary goes to all of them
+ * (its own activity minimum keeps a dormant client silent); items that are
+ * only for live clients check `live`. Throws on a DB error so the caller can
+ * skip the tick instead of mailing from a half-read list.
+ * @returns {Promise<Array<{email, name, paymentEmail, live: boolean}>>}
+ */
+export async function getAllClients() {
+  const docs = await ClientPaymentLookup.find({ email: { $exists: true, $ne: "" } })
+    .select("email name paymentEmail status isPaused")
+    .lean();
+  return docs
+    .map((d) => ({
+      email: String(d.email || "").toLowerCase().trim(),
+      name: d.name || "",
+      paymentEmail: String(d.paymentEmail || "").toLowerCase().trim(),
+      live: d.status === ACTIVE_UNPAUSED_FILTER.status && d.isPaused !== true
+    }))
+    .filter((c) => c.email);
+}
+
 const normAddr = (e) => String(e || "").toLowerCase().trim();
 
 /**

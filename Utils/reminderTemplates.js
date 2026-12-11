@@ -345,30 +345,38 @@ function buildText({ headline, windowText, rows, extraLines, footerNote, unsubUr
  * ------------------------------------------------------------------ */
 
 function buildDailySummary({ client, stats, windowText }) {
-  const added = stats.addedCount;
+  const added = num(stats.addedCount);
+  const applied = num(stats.appliedCount);
 
-  // ROLES ADDED ONLY. "Applications submitted" was removed deliberately: on a
-  // normal day it reads 0 because the applying happens after the roles are
-  // queued, and a daily mail whose headline number is zero reads as "nothing
-  // happened" no matter what sits underneath it. The weekly report is where
-  // submissions get counted, over a window long enough to be non-zero.
+  // Both figures, but only the ones that are not zero. The mail goes out when
+  // either figure reaches 5 (Utils/reminderItems.js), so a day can have 0
+  // added and 8 applied. Printing "0 new roles added" reads as "nothing
+  // happened" (seen 14 Sept 2026), so a zero figure is left out entirely.
   //
   // Numbers only, no role list. The roles themselves live on the dashboard; a
   // daily list in the inbox is the fastest way to turn a status mail into a
-  // line-item audit. See the policy block at the top of this file.
-  // ONE NUMBER. Interview and offer rows were removed too: those events reach
-  // the client the moment they land, through the inbox milestone alert, which
-  // carries the company and the actual mail. Repeating them here as a bare
-  // count adds nothing and invites "which offer?" a day after the fact.
-  const rows = [{ label: "New roles added", value: fmtNum(added), strong: true }];
+  // line-item audit. Interviews and offers reach the client the moment they
+  // land, through the inbox milestone alert, so they are not repeated here.
+  const addedText = `${fmtNum(added)} new ${plural(added, "role", "roles")} added`;
+  const appliedText = `${fmtNum(applied)} ${plural(applied, "application", "applications")} sent`;
+  const parts = [...(added > 0 ? [addedText] : []), ...(applied > 0 ? [appliedText] : [])];
+  const rows = [
+    ...(added > 0 ? [{ label: "New roles added", value: fmtNum(added), strong: true }] : []),
+    ...(applied > 0 ? [{ label: "Applications sent", value: fmtNum(applied), strong: added <= 0 }] : [])
+  ];
 
-  const subject = `Daily update: ${added} new ${plural(added, "role", "roles")} added (${windowText})`;
+  const subject = `Daily update: ${parts.join(", ")} (${windowText})`;
 
-  const ledeBlock = lede(fmtNum(added), `new ${plural(added, "role", "roles")} added to your tracker today`);
+  // Lead with applications when there are any: that is the work the client
+  // pays for. Otherwise lead with roles added.
+  const ledeBlock =
+    applied > 0
+      ? lede(fmtNum(applied), `${plural(applied, "application", "applications")} sent for you today`)
+      : lede(fmtNum(added), `new ${plural(added, "role", "roles")} added to your tracker today`);
 
   return {
     subject,
-    preheader: `${added} new ${plural(added, "role", "roles")} added.`,
+    preheader: `${parts.join(", ")}.`,
     dateText: windowText,
     headline: "Today on your account",
     subline: "",
@@ -382,7 +390,6 @@ function buildDailySummary({ client, stats, windowText }) {
     footerNote: `Daily summary for ${client.email}. Reply to this email to change what we send.`
   };
 }
-
 
 /** Bucket a month's byDay rows into calendar weeks for the monthly table. */
 function weekBuckets(byDay) {
