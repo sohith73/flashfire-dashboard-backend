@@ -8,18 +8,19 @@
 // (optimizePrompt in the optimize-with-gemini flow). When those rules change
 // there, change them here too.
 //
-// The job description, the client's profile and the client's own prompt are
-// NOT in the response: the agent reads them from the read-only database.
+// The claim response also carries the job description, the client's profile
+// (safe fields only) and the client's own prompt, so the agent needs no
+// database access of its own.
 
 import { buildResumeOptimizationInstructionPrompt } from "./resumeOptimizationPrompt.js";
 
 export const AGENT_OUTPUT_INSTRUCTION =
   "Return ONLY the resume JSON object, same shape and ids as baseResume.resumeData.";
 
-export const AGENT_CONTEXT_INSTRUCTIONS = `Where to read the rest (read-only database):
-- The job description: collection jobdbs, the document whose _id is lease.jobId, field jobDescription.
-- The client's profile: collection profiles, matched on the client's email (job.userID). Use it only to stay truthful; never copy personal details into the resume that are not already there.
-- The client's own instructions: collection airesumeconfigs, the document whose email is job.userID, field prompt. Follow them unless they conflict with the rules here.`;
+export const AGENT_CONTEXT_INSTRUCTIONS = `The rest of the claim response:
+- job.jobDescription: optimize against this (it is often HTML; read the text).
+- profile: the client's targets and background. Use it only to stay truthful; never copy personal details into the resume that are not already there.
+- clientPrompt: the client's own instructions. Follow them unless they conflict with the rules here.`;
 
 export const GEMINI_OPTIMIZE_RULES = `You are an expert ATS resume optimizer. Optimize the resume in baseResume.resumeData strictly following these rules.
 If you get anything in the publications section, do not change it.

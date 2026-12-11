@@ -218,10 +218,10 @@ test("save: upserts, resets the agent cache, returns the config", async () => {
 
 const ROUTES_SRC = readFileSync(new URL("../../Routes.js", import.meta.url), "utf8");
 
-test("the agent routes take the agent key and the ops routes the ops key", () => {
-  assert.match(ROUTES_SRC, /app\.post\("\/ai-resume\/agent\/claim", requireAgentKey, claimAiResumeJob\)/);
-  assert.match(ROUTES_SRC, /app\.post\("\/ai-resume\/agent\/jobs\/:id\/result", requireAgentKey, submitAiResumeResult\)/);
-  assert.match(ROUTES_SRC, /app\.post\("\/ai-resume\/agent\/jobs\/:id\/fail", requireAgentKey, failAiResumeJob\)/);
+test("the agent and ops routes all take the ops key", () => {
+  assert.match(ROUTES_SRC, /app\.post\("\/ai-resume\/agent\/claim", requireOpsKey, claimAiResumeJob\)/);
+  assert.match(ROUTES_SRC, /app\.post\("\/ai-resume\/agent\/jobs\/:id\/result", requireOpsKey, submitAiResumeResult\)/);
+  assert.match(ROUTES_SRC, /app\.post\("\/ai-resume\/agent\/jobs\/:id\/fail", requireOpsKey, failAiResumeJob\)/);
   assert.match(ROUTES_SRC, /app\.get\("\/ops\/ai-resume\/overview", requireOpsKey, getAiResumeOverview\)/);
   assert.match(ROUTES_SRC, /app\.get\("\/ops\/ai-resume\/config\/:email", requireOpsKey, getAiResumeConfigForOps\)/);
   assert.match(ROUTES_SRC, /app\.put\("\/ops\/ai-resume\/config\/:email", requireOpsKey, putAiResumeConfigForOps\)/);

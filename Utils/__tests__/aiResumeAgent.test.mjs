@@ -8,9 +8,9 @@ import express from "express";
 import mongoose from "mongoose";
 
 mongoose.set("bufferCommands", false); // a stray real query must fail fast, not hang
-process.env.AI_RESUME_AGENT_KEY = "test-agent-key";
+process.env.OPS_SECRET_KEY = "test-ops-key";
 
-const { default: requireAgentKey } = await import("../../Middlewares/RequireAgentKey.js");
+const { default: requireOpsKey } = await import("../../Middlewares/RequireOpsKey.js");
 const { createAiResumeAgentHandlers, validateAgentResume, LEASE_MS } = await import("../../Controllers/AiResumeAgent.js");
 const { buildAiResumeAgentRules } = await import("../aiResumeAgentRules.js");
 const { MAX_ATTEMPTS } = await import("../../src/services/optimizedResumeSave.js");
@@ -74,11 +74,40 @@ const FakeConfig = {
     const rows = configs.filter((c) => c.engine === query.engine);
     return { select: () => ({ lean: async () => rows }) };
   },
+  findOne(query) {
+    const row = configs.find((c) => c.email === query.email) || null;
+    return { select: () => ({ lean: async () => row }) };
+  },
+};
+
+// A stored profile with fields the agent must never see next to ones it may.
+const PROFILE = {
+  email: "client@example.com",
+  firstName: "Asha",
+  preferredRoles: ["Backend Engineer"],
+  yearsOfExperience: "4",
+  ssn: "123-45-6789",
+  openaiKey: "sk-should-never-leave",
+  contactNumber: "+1 555 0100",
+};
+const FakeProfile = {
+  findOne(query) {
+    const ok = query.email.test(PROFILE.email);
+    return {
+      select(fields) {
+        calls.profileSelect = fields;
+        const keep = new Set(fields.split(" "));
+        const picked = ok ? Object.fromEntries(Object.entries(PROFILE).filter(([k]) => keep.has(k))) : null;
+        return { lean: async () => picked };
+      },
+    };
+  },
 };
 
 const h = createAiResumeAgentHandlers({
   Job: FakeJob,
   Config: FakeConfig,
+  Profile: FakeProfile,
   now: () => NOW,
   fetchBaseResume: async (email) => {
     calls.fetchBase.push(email);
@@ -111,18 +140,18 @@ const h = createAiResumeAgentHandlers({
 
 const app = express();
 app.use(express.json());
-app.post("/ai-resume/agent/claim", requireAgentKey, h.claim);
-app.post("/ai-resume/agent/jobs/:id/result", requireAgentKey, h.result);
-app.post("/ai-resume/agent/jobs/:id/fail", requireAgentKey, h.fail);
+app.post("/ai-resume/agent/claim", requireOpsKey, h.claim);
+app.post("/ai-resume/agent/jobs/:id/result", requireOpsKey, h.result);
+app.post("/ai-resume/agent/jobs/:id/fail", requireOpsKey, h.fail);
 const server = app.listen(0);
 await new Promise((resolve) => server.once("listening", resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 test.after(() => server.close());
 
-const call = (path, body = {}, key = "test-agent-key") =>
+const call = (path, body = {}, key = "test-ops-key") =>
   fetch(`${base}${path}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...(key ? { "x-agent-key": key } : {}) },
+    headers: { "Content-Type": "application/json", ...(key ? { "x-ops-key": key } : {}) },
     body: JSON.stringify(body),
   }).then(async (r) => {
     const text = await r.text();
@@ -171,7 +200,7 @@ function goodResult() {
 
 test.beforeEach(() => {
   jobs = [pendingJob()];
-  configs = [{ email: CLIENT, engine: "claude" }];
+  configs = [{ email: CLIENT, engine: "claude", prompt: "Lead with Go." }];
   baseResponse = structuredClone(BASE);
   saveBehaviour = null;
   calls = { fetchBase: [], save: [], failed: [], skipped: [], coverLetter: [], updateOne: [], released: 0 };
@@ -241,7 +270,7 @@ test("claim: the filter matches the worker's queue rules plus the engine's clien
   assert.equal(calls.released, 1, "expired leases are swept before claiming");
 });
 
-test("claim: 200 carries the lease, job card, filtered base resume and rules, never the JD", async () => {
+test("claim: 200 carries the lease, job and JD, filtered base resume, safe profile, client prompt and rules", async () => {
   const r = await call("/ai-resume/agent/claim", { engine: "claude", email: "CLIENT@example.com" });
   assert.equal(r.status, 200);
   assert.equal(r.body.success, true);
@@ -255,7 +284,11 @@ test("claim: 200 carries the lease, job card, filtered base resume and rules, ne
     companyName: "Acme",
     jobLocation: "Remote",
     joblink: "https://acme.example/jobs/1",
+    jobDescription: "SECRET JD TEXT about Go and Kafka",
   });
+  assert.deepEqual(r.body.profile, { firstName: "Asha", preferredRoles: ["Backend Engineer"], yearsOfExperience: "4" });
+  assert.ok(!/123-45-6789|sk-should-never-leave|555 0100/.test(r.text), "no SSN, key or phone in the response");
+  assert.equal(r.body.clientPrompt, "Lead with Go.");
   const rd = r.body.baseResume.resumeData;
   assert.equal(rd.resumeId, undefined, "service envelope stripped");
   assert.equal(rd.firstName, undefined);
@@ -266,8 +299,6 @@ test("claim: 200 carries the lease, job card, filtered base resume and rules, ne
   assert.deepEqual(r.body.baseResume.sectionOrder, BASE.sectionOrder);
   assert.deepEqual(r.body.baseResume.sectionTitles, { skills: "TOOLS" });
   assert.match(r.body.rules, /Return ONLY the resume JSON object, same shape and ids as baseResume\.resumeData\./);
-  assert.ok(!r.text.includes("SECRET JD TEXT"), "the job description is never in the response");
-  assert.equal(r.body.jobDescription, undefined);
   assert.deepEqual(calls.fetchBase, ["Client@Example.com"]);
 });
 
@@ -433,7 +464,7 @@ test("rules: house prefix, ported Gemini rules, output line; India variant follo
   const rules = buildAiResumeAgentRules({ jobDescription: "Go role in New York" });
   assert.match(rules, /Make sure not to cut down or shorten any points/);
   assert.match(rules, /Skills: append only/);
-  assert.match(rules, /airesumeconfigs/);
+  assert.match(rules, /clientPrompt: the client.s own instructions/);
   assert.ok(rules.trimEnd().endsWith("Return ONLY the resume JSON object, same shape and ids as baseResume.resumeData."));
   assert.ok(!rules.includes("Go role in New York"), "the JD text itself is not in the rules");
   assert.ok(!rules.includes("India"));

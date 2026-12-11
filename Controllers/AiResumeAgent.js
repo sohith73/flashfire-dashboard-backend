@@ -7,10 +7,10 @@
 //   POST /ai-resume/agent/jobs/:id/result   upload the optimized resume JSON
 //   POST /ai-resume/agent/jobs/:id/fail     give up on this attempt
 //
-// All three sit behind requireAgentKey (x-agent-key). The job description,
-// profile and client prompt are not served here: the agent reads them from a
-// read-only database user. The base resume is, because it lives in another
-// cluster behind RESUME_API_URL.
+// All three sit behind requireOpsKey (x-ops-key): the sessions run on the ops
+// machine like the other ops tools. The claim answers with everything the
+// agent needs (job description, base resume, safe profile fields, the client's
+// prompt, the rules), so the session needs no database access of its own.
 //
 // A claim is a 15 minute lease. An agent that never reports back loses the job
 // to the lease sweep (releaseExpiredAgentLeases), which puts it back to
@@ -18,6 +18,7 @@
 
 import { JobModel } from "../Schema_Models/JobModel.js";
 import { AiResumeConfig, AGENT_ENGINES } from "../Schema_Models/AiResumeConfig.js";
+import { ProfileModel } from "../Schema_Models/ProfileModel.js";
 import { sanitizeSectionTitles } from "../Utils/sectionTitles.js";
 import { buildAiResumeAgentRules } from "../Utils/aiResumeAgentRules.js";
 import {
@@ -41,6 +42,27 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
 const MAX_AGENT_NAME = 80;
 const MAX_ERROR_CHARS = 500;
+
+// What the agent may see of a client's profile: targets and background that
+// help it keep the resume truthful and on-target. An allowlist, so a field
+// added to the profile later (SSN, keys, documents) never leaks by default.
+export const AGENT_PROFILE_FIELDS = Object.freeze([
+  "firstName",
+  "lastName",
+  "visaStatus",
+  "usWorkEligibility",
+  "bachelorsUniDegree",
+  "bachelorsGradMonthYear",
+  "mastersUniDegree",
+  "mastersGradMonthYear",
+  "preferredRoles",
+  "experienceLevel",
+  "yearsOfExperience",
+  "preferredLocations",
+  "targetCompanies",
+  "employmentTypes",
+  "aiSummary",
+]);
 
 const normEmail = (e) => String(e || "").toLowerCase().trim();
 const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -108,6 +130,7 @@ const defaultEnqueueCoverLetter = async (job, opts) => {
 export function createAiResumeAgentHandlers(deps = {}) {
   const Job = deps.Job || JobModel;
   const Config = deps.Config || AiResumeConfig;
+  const Profile = deps.Profile || ProfileModel;
   const fetchBase = deps.fetchBaseResume || fetchBaseResume;
   const save = deps.saveOptimizedResume || saveOptimizedResume;
   const markFailed = deps.markOptimizationFailed || markOptimizationFailed;
@@ -231,6 +254,21 @@ export function createAiResumeAgentHandlers(deps = {}) {
       }
       if (error) return sendBaseError(res, error);
 
+      // Context only; a lookup failure costs the agent context, not the job.
+      const owner = new RegExp(`^${escapeRegex(normEmail(job.userID))}$`, "i");
+      let profile = null;
+      let clientPrompt = "";
+      try {
+        [profile, clientPrompt] = await Promise.all([
+          Profile.findOne({ email: owner }).select(AGENT_PROFILE_FIELDS.join(" ")).lean(),
+          Config.findOne({ email: normEmail(job.userID) }).select("prompt").lean().then((c) => c?.prompt || ""),
+        ]);
+      } catch (err) {
+        console.error(`${TAG} [${job.userID}] [${job._id}] profile/prompt lookup failed (sending without):`, err?.message || err);
+      }
+      const safeProfile = {};
+      for (const f of AGENT_PROFILE_FIELDS) if (profile?.[f] !== undefined) safeProfile[f] = profile[f];
+
       return res.status(200).json({
         success: true,
         lease: { jobId: String(job._id), leaseUntil: job.autoOptimization.leaseUntil },
@@ -242,7 +280,10 @@ export function createAiResumeAgentHandlers(deps = {}) {
           companyName: job.companyName,
           jobLocation: job.jobLocation,
           joblink: job.joblink,
+          jobDescription: job.jobDescription || "",
         },
+        profile: safeProfile,
+        clientPrompt,
         baseResume: {
           resumeData: prepared.filteredResume,
           checkboxStates: prepared.checkboxStates,
