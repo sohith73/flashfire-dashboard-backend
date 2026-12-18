@@ -26,6 +26,10 @@ const SpeedyApplyProfileSchema = new mongoose.Schema(
     // rows still resolve. New writes always go to apiKeyEnc and blank apiKey.
     apiKey: { type: String, default: "" },
     apiKeyEnc: { type: String, default: "" },
+    // Job-site logins (Workday, iCIMS...) the extension fills into sign-in and
+    // Create Account pages. JSON, AES-encrypted; never stored in plaintext.
+    // See Utils/speedyApplyPortalCreds.js.
+    portalCredsEnc: { type: String, default: "" },
 
     updatedAt: { type: Date, default: Date.now }
   },
