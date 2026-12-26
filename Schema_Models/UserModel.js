@@ -96,7 +96,7 @@ export const userSchema = new mongoose.Schema(
       hash: { type: String },
     },
     amountPaid: { type: String, default: "0" },
-    currency: { type: String, default: "USD" }, // "USD", "CAD", "GBP", "AUD", "EUR"
+    currency: { type: String, default: "USD" }, // "USD", "CAD", "GBP", "AUD", "EUR", "AED", "SAR", "QAR", "KWD", "BHD", "OMR"
   },
   { timestamps: true }
 );

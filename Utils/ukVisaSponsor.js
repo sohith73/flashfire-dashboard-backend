@@ -217,13 +217,18 @@ const UK_COUNTRY = "UK";
 /** Pure rule, shared with clients-tracking's Client Job Analysis derivation. */
 // Mirrors clients-tracking's Client Job Analysis (applications_monitor_backend
 // index.js, clientCountry derivation) rule for rule, so both screens agree.
+const GULF_COUNTRY_BY_CURRENCY = {
+  AED: "UAE", SAR: "Saudi Arabia", QAR: "Qatar", KWD: "Kuwait", BHD: "Bahrain", OMR: "Oman",
+};
+
 export function deriveClientCountry(trackingDoc) {
   const set = trackingDoc?.clientCountry;
-  if (["USA", "Canada", "UK", "Australia", "Europe"].includes(set)) return { country: set, source: "clientCountry" };
+  if (["USA", "Canada", "UK", "Australia", "Europe", ...Object.values(GULF_COUNTRY_BY_CURRENCY)].includes(set)) return { country: set, source: "clientCountry" };
   const amt = String(trackingDoc?.amountPaid ?? "");
   const byPayment =
     amt.startsWith("CAD") ? "Canada"
     : amt.startsWith("AUD") ? "Australia"
+    : GULF_COUNTRY_BY_CURRENCY[amt.slice(0, 3)] ? GULF_COUNTRY_BY_CURRENCY[amt.slice(0, 3)]
     : amt.startsWith("£") ? UK_COUNTRY
     : amt.startsWith("€") ? "Europe"
     : amt.startsWith("$") || amt.startsWith("₹") ? "USA"
