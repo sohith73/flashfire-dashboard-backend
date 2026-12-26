@@ -292,7 +292,8 @@ app.post("/api/stripe-webhook", express.raw({ type: "application/json" }), async
   const planTarget = metadata.plan;
   const addonApps = metadata.addon;
   const currency = (session.currency || "usd").toUpperCase();
-  const amountPaid = ((session.amount_total || 0) / 100).toFixed(2);
+  // KWD, BHD and OMR have 3 decimal places in Stripe; the rest have 2.
+  const amountPaid = ((session.amount_total || 0) / (["KWD", "BHD", "OMR"].includes(currency) ? 1000 : 100)).toFixed(2);
   const currentDate = new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" });
 
   if (!email) {

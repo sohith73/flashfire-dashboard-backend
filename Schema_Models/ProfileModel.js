@@ -334,7 +334,7 @@ export const profileSchema = new mongoose.Schema({
   },
   currency: {
     type: String,
-    enum: ["USD", "GBP", "CAD", "AUD", "INR", "EUR"],
+    enum: ["USD", "GBP", "CAD", "AUD", "INR", "EUR", "AED", "SAR", "QAR", "KWD", "BHD", "OMR"],
     default: "USD",
   },
   preferredLocations: {

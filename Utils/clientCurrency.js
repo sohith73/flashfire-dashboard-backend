@@ -15,6 +15,12 @@ const CURRENCY_BY_COUNTRY = {
   UK: "GBP",
   Australia: "AUD",
   Europe: "EUR",
+  UAE: "AED",
+  "Saudi Arabia": "SAR",
+  Qatar: "QAR",
+  Kuwait: "KWD",
+  Bahrain: "BHD",
+  Oman: "OMR",
 };
 
 /**
