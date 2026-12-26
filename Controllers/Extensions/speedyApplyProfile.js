@@ -7,7 +7,7 @@
 // read/write their own SpeedyApply data, regardless of any email in the body.
 //
 // Synced payloads: profile, settings, resume, tracker, learned, savedAnswers,
-// apiKey. Every one of them is optional on write; only the keys actually present
+// apiKey, portalCreds. Every one of them is optional on write; only the keys actually present
 // in the body are touched, so a settings-only save never wipes the stored profile.
 
 import dotenv from "dotenv";
@@ -18,6 +18,10 @@ import { uploadFile } from "../../Utils/storageService.js";
 import { getPresignedUrl } from "../../Utils/r2Storage.js";
 import { encrypt, decrypt } from "../../Utils/CryptoHelper.js";
 import { buildSeedProfile, mergeSeed } from "../../Utils/speedyApplySeed.js";
+import { SpeedyApplyOperatorCode } from "../../Schema_Models/SpeedyApplyOperatorCode.js";
+import { SpeedyApplyApplication } from "../../Schema_Models/SpeedyApplyApplication.js";
+import { applicationsFromTracker } from "../../Utils/speedyApplyOperator.js";
+import { cleanPortalCreds, encryptPortalCreds, decryptPortalCreds } from "../../Utils/speedyApplyPortalCreds.js";
 
 dotenv.config();
 
@@ -58,6 +62,19 @@ function decryptApiKey(doc) {
     }
   }
   return doc?.apiKey || ""; // legacy plaintext row
+}
+
+// ---- Job-site logins at rest ----------------------------------------------
+// The client's passwords for Workday, iCIMS... Unlike the Gemini key there is no
+// plaintext fallback: if encryption fails the save is refused.
+
+function readPortalCreds(doc) {
+  try {
+    return decryptPortalCreds(doc?.portalCredsEnc, decrypt);
+  } catch (e) {
+    console.error("[speedyapply] portalCreds decryption failed:", e?.message || e);
+    return null;
+  }
 }
 
 // storeResume: given the resume payload the extension sends, upload its bytes to
@@ -203,6 +220,35 @@ async function seedFromDashboard(email, storedProfile) {
   }
 }
 
+// Credit newly logged applications to the operator (admin panel: who applied to
+// what). Never throws: the profile save already succeeded, and the extension
+// sends the whole tracker each time, so a failed write is made up on the next one.
+async function recordApplications(clientEmail, tracker, operator) {
+  if (!operator?.email || !Array.isArray(tracker) || !tracker.length) return;
+  try {
+    const stamped = tracker.filter((e) => e?.loggedBy && typeof e.id === "string");
+    if (!stamped.length) return;
+    const logged = await SpeedyApplyApplication.find({ clientEmail, entryId: { $in: stamped.map((e) => e.id) } }).select("entryId").lean();
+    const have = new Set(logged.map((a) => a.entryId));
+    const fresh = stamped.filter((e) => !have.has(e.id));
+    if (!fresh.length) return;
+
+    const others = [...new Set(fresh.map((e) => String(e.loggedBy).trim().toLowerCase()))].filter((e) => e !== operator.email);
+    const knownOperators = new Set(others.length ? await SpeedyApplyOperatorCode.distinct("email", { email: { $in: others } }) : []);
+    const docs = applicationsFromTracker(fresh, { clientEmail, operator, knownOperators });
+    if (!docs.length) return;
+    // Oldest first, so the newest application gets the newest _id (the list's sort key).
+    await SpeedyApplyApplication.bulkWrite(
+      docs.reverse().map((doc) => ({
+        updateOne: { filter: { clientEmail: doc.clientEmail, entryId: doc.entryId }, update: { $setOnInsert: doc }, upsert: true },
+      })),
+      { ordered: false }
+    );
+  } catch (err) {
+    console.error("[speedyapply] could not record who applied:", err?.message || err);
+  }
+}
+
 // GET /extension/speedyapply/profile
 // Returns the saved blobs (or nulls when the client has never saved).
 export async function getSpeedyApplyProfile(req, res) {
@@ -227,6 +273,7 @@ export async function getSpeedyApplyProfile(req, res) {
       learned: doc?.learned || null,
       savedAnswers: Array.isArray(doc?.savedAnswers) ? doc.savedAnswers : null,
       apiKey: decryptApiKey(doc),
+      portalCreds: readPortalCreds(doc),
       updatedAt: doc?.updatedAt || null
     });
   } catch (err) {
@@ -236,16 +283,32 @@ export async function getSpeedyApplyProfile(req, res) {
 }
 
 // POST /extension/speedyapply/profile
-// Body: { profile?, settings?, resume?, tracker?, learned?, savedAnswers?, apiKey? } — any
+// Body: { profile?, settings?, resume?, tracker?, learned?, savedAnswers?, apiKey?, portalCreds? } — any
 // subset. Only the provided keys are written, so a settings-only save never
 // wipes the stored profile/resume.
 export async function saveSpeedyApplyProfile(req, res) {
   const email = clientEmailFromReq(req);
   if (!email) return res.status(401).json({ error: "unauthorized" });
 
-  const { profile, settings, resume, tracker, learned, savedAnswers, apiKey } = req.body || {};
-  const provided = [profile, settings, resume, tracker, learned, savedAnswers, apiKey].some((v) => v !== undefined);
+  const { profile, settings, resume, tracker, learned, savedAnswers, apiKey, portalCreds } = req.body || {};
+  const provided = [profile, settings, resume, tracker, learned, savedAnswers, apiKey, portalCreds].some((v) => v !== undefined);
   if (!provided) return res.status(400).json({ error: "nothing_to_save" });
+
+  let portalCredsEnc;
+  if (portalCreds !== undefined) {
+    if (portalCreds === null) {
+      portalCredsEnc = "";
+    } else {
+      const clean = cleanPortalCreds(portalCreds);
+      if (!clean) return res.status(400).json({ error: "invalid_portal_creds" });
+      try {
+        portalCredsEnc = encryptPortalCreds(clean, encrypt);
+      } catch (e) {
+        console.error("[speedyapply] portalCreds encryption failed:", e?.message || e);
+        return res.status(500).json({ error: "encryption_failed" });
+      }
+    }
+  }
 
   const set = { clientEmail: email, updatedAt: new Date() };
   if (profile !== undefined) set.profile = profile;
@@ -254,6 +317,7 @@ export async function saveSpeedyApplyProfile(req, res) {
   if (tracker !== undefined) set.tracker = Array.isArray(tracker) ? tracker.slice(0, TRACKER_MAX) : [];
   if (learned !== undefined) set.learned = capLearned(learned);
   if (apiKey !== undefined) Object.assign(set, encryptApiKey(apiKey));
+  if (portalCredsEnc !== undefined) set.portalCredsEnc = portalCredsEnc;
 
   try {
     if (savedAnswers !== undefined) {
@@ -268,6 +332,7 @@ export async function saveSpeedyApplyProfile(req, res) {
       { $set: set },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     ).lean();
+    await recordApplications(email, set.tracker, req.speedyApplyOperator);
     return res.status(200).json({ ok: true, email, updatedAt: doc?.updatedAt || null });
   } catch (err) {
     console.error("[speedyapply] save error:", err?.message || err);

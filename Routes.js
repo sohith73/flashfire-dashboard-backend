@@ -118,12 +118,14 @@ import { ReciveData } from "./Controllers/Extensions/reciveData.js";
 import { extractJobData } from "./Controllers/Extensions/extractJobData.js";
 import ClientLogin from "./Controllers/Extensions/clientLogin.js";
 import { getSpeedyApplyProfile, saveSpeedyApplyProfile } from "./Controllers/Extensions/speedyApplyProfile.js";
-import { speedyApplyLogin, getSpeedyApplyAccessCode, rotateSpeedyApplyAccessCode } from "./Controllers/Extensions/speedyApplyAccess.js";
+import { speedyApplyLogin, speedyApplyOperatorLogin, getSpeedyApplyAccessCode, rotateSpeedyApplyAccessCode } from "./Controllers/Extensions/speedyApplyAccess.js";
 import { listSpeedyApplyOptimizedResumes, getSpeedyApplyOptimizedResumePdf } from "./Controllers/Extensions/speedyApplyResumes.js";
 import { listSpeedyApplyCoverLetters, getSpeedyApplyCoverLetterFile, getSpeedyApplyJobCoverLetter } from "./Controllers/Extensions/speedyApplyCoverLetters.js";
 import { getBaseCoverLetter, putBaseCoverLetter } from "./Controllers/operations/BaseCoverLetter.js";
 import { generateSpeedyApplyCoverLetter } from "./Controllers/Extensions/speedyApplyCoverLetterWriter.js";
 import SpeedyApplyAuth from "./Middlewares/SpeedyApplyAuth.js";
+import RequireOptimizerAdmin from "./Middlewares/RequireOptimizerAdmin.js";
+import { listOperatorCodes, createOperatorCode, deleteOperatorCode, listOperatorApplications } from "./Controllers/Extensions/speedyApplyOperators.js";
 import { onboardingTick } from "./src/services/onboardingMailWorker.js";
 import { OnboardingMailStatus, SendOnboardingMailStep } from "./Controllers/OnboardingMailStatus.js";
 import { getExtensionExclusionLists } from "./Controllers/Extensions/exclusionLists.js";
@@ -828,12 +830,14 @@ app.post('/extension/settings/update', updateExtensionSettings);
 app.post('/extension/clientLogin', ClientLogin);
 app.get('/extension/profile', ExtensionAuth, extGetProfile);
 app.patch('/extension/profile', ExtensionAuth, extPatchProfile);
-// SpeedyApply sign-in: dashboard email + password + the access code the client's
-// dashboard shows (30 days, then a new one). Every other SpeedyApply route takes
-// only that login's token, and only while its code is still current.
+// SpeedyApply sign-in: the client's dashboard email + password, then the
+// operator's own 6-digit code. Every other SpeedyApply route takes only that
+// login's token, and only until an admin deletes the operator code. The access
+// code routes serve extensions older than 1.19 (SPEEDYAPPLY_ACCESS_CODE_LOGIN).
 app.get('/speedyapply/access-code', LocalTokenValidator, getSpeedyApplyAccessCode);
 app.post('/speedyapply/access-code/rotate', LocalTokenValidator, rotateSpeedyApplyAccessCode);
 app.post('/extension/speedyapply/login', speedyApplyLogin);
+app.post('/extension/speedyapply/login/operator', speedyApplyOperatorLogin);
 // FlashFire MCP server: a client connects Claude to their own account.
 // Keys are made and revoked by the client from Profile (never an operator
 // view); the MCP endpoint takes the key as a Bearer header, or in the URL for
@@ -906,6 +910,12 @@ app.post('/api/extension-codes/verify', verifyExtensionCode);
 app.get('/api/extension-codes', listExtensionCodes);
 app.delete('/api/extension-codes/:code', deleteExtensionCode);
 app.post('/api/extension-codes/delete', deleteExtensionCode);
+
+// Auto Fill Extension operator codes (6 digits, no expiry) and who applied to what.
+app.get('/api/autofill-operator-codes', RequireOptimizerAdmin, listOperatorCodes);
+app.post('/api/autofill-operator-codes', RequireOptimizerAdmin, createOperatorCode);
+app.get('/api/autofill-operator-codes/applications', RequireOptimizerAdmin, listOperatorApplications);
+app.delete('/api/autofill-operator-codes/:id', RequireOptimizerAdmin, deleteOperatorCode);
 
 app.get("/admin/recruiter-groups", listGroups);
 app.post("/admin/recruiter-groups", createGroup);

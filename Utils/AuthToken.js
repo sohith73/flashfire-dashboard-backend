@@ -45,12 +45,18 @@ export function signAuthToken(payload, options = {}) {
 
 // Returns the decoded payload, or null when the token is missing/invalid/expired
 // under both secrets.
+//
+// A token made for one purpose (it carries `aud`, like the Auto Apply
+// extension's) is refused unless the caller asks for that audience. Without this
+// an extension token could be traded for a dashboard session at /refresh-token
+// and outlive the operator code it was opened with.
 export function verifyAuthToken(token, options = {}) {
      if (!token || typeof token !== 'string') return null;
 
      for (const secret of [PRIMARY_SECRET, LEGACY_SECRET]) {
           try {
-               return jwt.verify(token, secret, options);
+               const decoded = jwt.verify(token, secret, options);
+               return decoded?.aud && !options.audience ? null : decoded;
           } catch (err) {
                // An expired token is expired under either secret - stop early so
                // the caller gets a truthful "expired" rather than "malformed".
