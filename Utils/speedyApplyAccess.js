@@ -1,6 +1,9 @@
 import crypto from "crypto";
 
-// SpeedyApply sign-in needs three things: the client's dashboard email, their
+// Access codes are the sign-in of extensions older than 1.19. Newer ones ask for
+// the operator's own code instead (Utils/speedyApplyOperator.js).
+//
+// That sign-in needs three things: the client's dashboard email, their
 // password, and the access code shown on their FlashFire dashboard. The code is
 // the part a leaked password alone cannot supply. It lives 30 days, then the
 // dashboard issues a new one on its next view, and every extension session
@@ -9,6 +12,13 @@ import crypto from "crypto";
 // Everything here is pure so it can be tested without a database.
 
 export const SPEEDYAPPLY_AUDIENCE = "speedyapply";
+
+// Extensions older than 1.19 keep working until SPEEDYAPPLY_ACCESS_CODE_LOGIN is
+// set to "false". Turn it off once everyone has updated: applications logged
+// through the old sign-in cannot be credited to an operator.
+export const accessCodeLoginEnabled = () =>
+  String(process.env.SPEEDYAPPLY_ACCESS_CODE_LOGIN || "").trim().toLowerCase() !== "false";
+
 export const ACCESS_CODE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 // No 0/O, 1/I/L: the team reads these codes off a screen and types them.

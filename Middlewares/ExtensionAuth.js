@@ -13,7 +13,8 @@ export default function ExtensionAuth(req, res, next) {
       token,
       process.env.JWT_SECRET || 'flashfire-secret-key-2024'
     );
-    if (!decoded?.email) return res.status(401).json({ message: 'Invalid token payload' });
+    // Purpose-bound tokens (Auto Apply extension) are not scraper-extension tokens.
+    if (!decoded?.email || decoded.aud) return res.status(401).json({ message: 'Invalid token payload' });
     req.user = { email: decoded.email, name: decoded.name };
     next();
   } catch (err) {

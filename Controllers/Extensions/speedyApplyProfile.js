@@ -18,6 +18,9 @@ import { uploadFile } from "../../Utils/storageService.js";
 import { getPresignedUrl } from "../../Utils/r2Storage.js";
 import { encrypt, decrypt } from "../../Utils/CryptoHelper.js";
 import { buildSeedProfile, mergeSeed } from "../../Utils/speedyApplySeed.js";
+import { SpeedyApplyOperatorCode } from "../../Schema_Models/SpeedyApplyOperatorCode.js";
+import { SpeedyApplyApplication } from "../../Schema_Models/SpeedyApplyApplication.js";
+import { applicationsFromTracker } from "../../Utils/speedyApplyOperator.js";
 import { cleanPortalCreds, encryptPortalCreds, decryptPortalCreds } from "../../Utils/speedyApplyPortalCreds.js";
 
 dotenv.config();
@@ -217,6 +220,35 @@ async function seedFromDashboard(email, storedProfile) {
   }
 }
 
+// Credit newly logged applications to the operator (admin panel: who applied to
+// what). Never throws: the profile save already succeeded, and the extension
+// sends the whole tracker each time, so a failed write is made up on the next one.
+async function recordApplications(clientEmail, tracker, operator) {
+  if (!operator?.email || !Array.isArray(tracker) || !tracker.length) return;
+  try {
+    const stamped = tracker.filter((e) => e?.loggedBy && typeof e.id === "string");
+    if (!stamped.length) return;
+    const logged = await SpeedyApplyApplication.find({ clientEmail, entryId: { $in: stamped.map((e) => e.id) } }).select("entryId").lean();
+    const have = new Set(logged.map((a) => a.entryId));
+    const fresh = stamped.filter((e) => !have.has(e.id));
+    if (!fresh.length) return;
+
+    const others = [...new Set(fresh.map((e) => String(e.loggedBy).trim().toLowerCase()))].filter((e) => e !== operator.email);
+    const knownOperators = new Set(others.length ? await SpeedyApplyOperatorCode.distinct("email", { email: { $in: others } }) : []);
+    const docs = applicationsFromTracker(fresh, { clientEmail, operator, knownOperators });
+    if (!docs.length) return;
+    // Oldest first, so the newest application gets the newest _id (the list's sort key).
+    await SpeedyApplyApplication.bulkWrite(
+      docs.reverse().map((doc) => ({
+        updateOne: { filter: { clientEmail: doc.clientEmail, entryId: doc.entryId }, update: { $setOnInsert: doc }, upsert: true },
+      })),
+      { ordered: false }
+    );
+  } catch (err) {
+    console.error("[speedyapply] could not record who applied:", err?.message || err);
+  }
+}
+
 // GET /extension/speedyapply/profile
 // Returns the saved blobs (or nulls when the client has never saved).
 export async function getSpeedyApplyProfile(req, res) {
@@ -300,6 +332,7 @@ export async function saveSpeedyApplyProfile(req, res) {
       { $set: set },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     ).lean();
+    await recordApplications(email, set.tracker, req.speedyApplyOperator);
     return res.status(200).json({ ok: true, email, updatedAt: doc?.updatedAt || null });
   } catch (err) {
     console.error("[speedyapply] save error:", err?.message || err);
