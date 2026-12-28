@@ -21,6 +21,7 @@ import { buildSeedProfile, mergeSeed } from "../../Utils/speedyApplySeed.js";
 import { SpeedyApplyOperatorCode } from "../../Schema_Models/SpeedyApplyOperatorCode.js";
 import { SpeedyApplyApplication } from "../../Schema_Models/SpeedyApplyApplication.js";
 import { applicationsFromTracker } from "../../Utils/speedyApplyOperator.js";
+import { mergeSavedAnswers, stampOperator, updateSavedAnswers } from "../../Utils/speedyApplyAnswers.js";
 import { cleanPortalCreds, encryptPortalCreds, decryptPortalCreds } from "../../Utils/speedyApplyPortalCreds.js";
 
 dotenv.config();
@@ -30,9 +31,6 @@ dotenv.config();
 const TRACKER_MAX = 2000;
 // Same idea for learned aliases — the extension caps at 250, this is the backstop.
 const LEARNED_MAX = 1000;
-// Saved answers: the extension caps at 300 (content/saved-answers.js).
-const SAVED_ANSWERS_MAX = 500;
-const SAVED_ANSWER_KINDS = new Set(["text", "select", "radio", "checkbox", "listbox"]);
 
 const sanitize = (s) => String(s || "").replace(/[^a-z0-9._-]/gi, "_");
 
@@ -146,54 +144,6 @@ function capLearned(learned) {
   return out;
 }
 
-// The answers a client typed into questions autofill left empty, so the next
-// form with the same question fills itself. Stored oldest first, like the
-// extension keeps them, so the cap drops the oldest. Malformed entries are
-// dropped rather than stored: the extension fills real applications from them.
-// `deleted: true` is a tombstone: the client removed that answer, and the
-// tombstone stops another device from bringing it back.
-function cleanSavedAnswers(list) {
-  if (!Array.isArray(list)) return [];
-  const str = (v, max) => String(v ?? "").slice(0, max);
-  const out = [];
-  for (const e of list) {
-    if (!e || typeof e !== "object") continue;
-    const questionNormalized = str(e.questionNormalized, 250).trim();
-    if (questionNormalized.length < 3 || !SAVED_ANSWER_KINDS.has(e.kind)) continue;
-    const savedAt = str(e.savedAt, 40);
-    if (!Date.parse(savedAt)) continue;
-    const base = { questionNormalized, questionText: str(e.questionText, 250), kind: e.kind, savedAt };
-    if (e.deleted === true) {
-      out.push({ ...base, answer: "", deleted: true });
-      continue;
-    }
-    let answer;
-    if (Array.isArray(e.answer)) {
-      answer = e.answer.slice(0, 20).map((a) => str(a, 300)).filter((a) => a.trim());
-      if (!answer.length) continue;
-    } else {
-      answer = str(e.answer, 300);
-      if (!answer.trim()) continue;
-    }
-    out.push({ ...base, answer, portal: str(e.portal, 40), host: str(e.host, 200) });
-  }
-  return out;
-}
-
-// Two devices signed in as the same client each push their whole list, so a
-// plain overwrite would drop whatever the other device learned. Merge per
-// question instead: the newer savedAt wins, and a tie goes to the incoming copy.
-// Same rule as mergeSavedAnswerLists in the extension's shared/storage.js.
-function mergeSavedAnswers(stored, incoming) {
-  const byQuestion = new Map();
-  for (const e of [...cleanSavedAnswers(stored), ...cleanSavedAnswers(incoming)]) {
-    const prev = byQuestion.get(e.questionNormalized);
-    if (!prev || Date.parse(e.savedAt) >= Date.parse(prev.savedAt)) byQuestion.set(e.questionNormalized, e);
-  }
-  const merged = [...byQuestion.values()].sort((a, b) => Date.parse(a.savedAt) - Date.parse(b.savedAt));
-  return merged.slice(-SAVED_ANSWERS_MAX);
-}
-
 // seedFromDashboard: fill the gaps in the client's stored extension profile
 // from their FlashFire dashboard profile.
 //
@@ -249,6 +199,28 @@ async function recordApplications(clientEmail, tracker, operator) {
   }
 }
 
+// An operator can set answers in the dashboard before the client ever used the
+// extension. That document is not a saved profile: the extension must still
+// upload what it holds, resume included.
+function holdsOnlyAnswers(doc) {
+  return !doc.profile && !doc.settings && !doc.resume && !doc.tracker && !doc.learned && !doc.apiKey && !doc.apiKeyEnc && !doc.portalCredsEnc;
+}
+
+// GET /extension/speedyapply/saved-answers
+// Just the learned answers. The extension asks right before it fills a form, so
+// an answer an operator set in the dashboard a moment ago is used.
+export async function getSpeedyApplySavedAnswers(req, res) {
+  const email = clientEmailFromReq(req);
+  if (!email) return res.status(401).json({ error: "unauthorized" });
+  try {
+    const doc = await SpeedyApplyProfile.findOne({ clientEmail: email }).select("savedAnswers").lean();
+    return res.status(200).json({ ok: true, savedAnswers: Array.isArray(doc?.savedAnswers) ? doc.savedAnswers : [] });
+  } catch (err) {
+    console.error("[speedyapply] saved answers load error:", err?.message || err);
+    return res.status(500).json({ error: "load_failed" });
+  }
+}
+
 // GET /extension/speedyapply/profile
 // Returns the saved blobs (or nulls when the client has never saved).
 export async function getSpeedyApplyProfile(req, res) {
@@ -261,7 +233,7 @@ export async function getSpeedyApplyProfile(req, res) {
     return res.status(200).json({
       ok: true,
       email,
-      exists: !!doc,
+      exists: !!doc && !holdsOnlyAnswers(doc),
       profile: profile || null,
       // Which keys came from the dashboard profile rather than from the
       // client's own extension edits. The extension merges these locally
@@ -321,11 +293,7 @@ export async function saveSpeedyApplyProfile(req, res) {
 
   try {
     if (savedAnswers !== undefined) {
-      // Read-merge-write. Two saves from the same client landing in the same
-      // instant can still race; the losing device sends its answers again the next
-      // time it syncs.
-      const stored = await SpeedyApplyProfile.findOne({ clientEmail: email }).select("savedAnswers").lean();
-      set.savedAnswers = mergeSavedAnswers(stored?.savedAnswers, savedAnswers);
+      await updateSavedAnswers(email, (stored) => stampOperator(mergeSavedAnswers(stored, savedAnswers), stored, req.speedyApplyOperator?.email || ""));
     }
     const doc = await SpeedyApplyProfile.findOneAndUpdate(
       { clientEmail: email },

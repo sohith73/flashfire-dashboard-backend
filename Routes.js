@@ -117,7 +117,7 @@ import { getSpeedyApplyAiConfig, askSpeedyApplyAi } from "./Controllers/Extensio
 import { ReciveData } from "./Controllers/Extensions/reciveData.js";
 import { extractJobData } from "./Controllers/Extensions/extractJobData.js";
 import ClientLogin from "./Controllers/Extensions/clientLogin.js";
-import { getSpeedyApplyProfile, saveSpeedyApplyProfile } from "./Controllers/Extensions/speedyApplyProfile.js";
+import { getSpeedyApplyProfile, getSpeedyApplySavedAnswers, saveSpeedyApplyProfile } from "./Controllers/Extensions/speedyApplyProfile.js";
 import { speedyApplyLogin, speedyApplyOperatorLogin, getSpeedyApplyAccessCode, rotateSpeedyApplyAccessCode } from "./Controllers/Extensions/speedyApplyAccess.js";
 import { listSpeedyApplyOptimizedResumes, getSpeedyApplyOptimizedResumePdf } from "./Controllers/Extensions/speedyApplyResumes.js";
 import { listSpeedyApplyCoverLetters, getSpeedyApplyCoverLetterFile, getSpeedyApplyJobCoverLetter } from "./Controllers/Extensions/speedyApplyCoverLetters.js";
@@ -125,6 +125,7 @@ import { getBaseCoverLetter, putBaseCoverLetter } from "./Controllers/operations
 import { generateSpeedyApplyCoverLetter } from "./Controllers/Extensions/speedyApplyCoverLetterWriter.js";
 import SpeedyApplyAuth from "./Middlewares/SpeedyApplyAuth.js";
 import RequireOptimizerAdmin from "./Middlewares/RequireOptimizerAdmin.js";
+import { listAutofillAnswers, saveAutofillAnswer, deleteAutofillAnswer } from "./Controllers/operations/AutofillAnswers.js";
 import { listOperatorCodes, createOperatorCode, deleteOperatorCode, listOperatorApplications } from "./Controllers/Extensions/speedyApplyOperators.js";
 import { onboardingTick } from "./src/services/onboardingMailWorker.js";
 import { OnboardingMailStatus, SendOnboardingMailStep } from "./Controllers/OnboardingMailStatus.js";
@@ -818,6 +819,11 @@ app.post('/operations/reminders/deliveries', requireOpsKey, listReminderDeliveri
 // letter (Executive only, same worker as auto-optimization).
 app.get('/operations/base-cover-letter', requireOpsKey, getBaseCoverLetter);
 app.put('/operations/base-cover-letter', requireOpsKey, putBaseCoverLetter);
+// Auto fill (Operations tab): what the Auto Apply extension learned for the
+// client. Needs the client session Operations mints for an operator.
+app.get('/operations/autofill-answers', LocalTokenValidator, listAutofillAnswers);
+app.put('/operations/autofill-answers', LocalTokenValidator, saveAutofillAnswer);
+app.delete('/operations/autofill-answers/:id', LocalTokenValidator, deleteAutofillAnswer);
 
 //extensions
 app.post('/extension/login', ExtensionLogin);
@@ -853,6 +859,7 @@ app.delete(['/mcp', '/mcp/u/:key'], McpEnabled, handleMcpMethodNotAllowed);
 // login from any machine.
 app.get('/extension/speedyapply/profile', SpeedyApplyAuth, getSpeedyApplyProfile);
 app.post('/extension/speedyapply/profile', SpeedyApplyAuth, saveSpeedyApplyProfile);
+app.get('/extension/speedyapply/saved-answers', SpeedyApplyAuth, getSpeedyApplySavedAnswers);
 // SpeedyApply Ask AI — gpt-4o-mini answers from the client's saved profile.
 // Key is the `auto_fill_chatgpt_API` env var; prompt lives in speedyapplyaiprompts.
 app.get('/extension/speedyapply/ai-config', SpeedyApplyAuth, getSpeedyApplyAiConfig);
