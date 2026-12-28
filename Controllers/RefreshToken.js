@@ -58,12 +58,23 @@ export default async function RefreshToken(req, res) {
             });
         }
 
+        // An operator's view lasts as long as the operator works this client. A
+        // view with no operator in it was opened before sign-in was checked.
+        if (isOperatorView(decoded)) {
+            const operator = decoded.operator
+                ? await Operations.exists({ email: normalizeEmail(decoded.operator), managedUsers: user._id })
+                : null;
+            if (!operator) {
+                return res.status(401).json({ message: "Open this client from Operations again.", code: "OPERATOR_SIGN_IN" });
+            }
+        }
+
         return res.status(200).json({
             message: 'Token refreshed successfully',
             // An operator's view of a client stays an operator view, on the
             // operator window, instead of turning into a 30-day client session.
             token: isOperatorView(decoded)
-                ? signAuthToken({ email: user.email, name: user.name, role: 'User', via: OPERATOR_VIEW }, { expiresIn: OPERATOR_VIEW_EXPIRY })
+                ? signAuthToken({ email: user.email, name: user.name, role: 'User', via: OPERATOR_VIEW, operator: decoded.operator }, { expiresIn: OPERATOR_VIEW_EXPIRY })
                 : signAuthToken({ email: user.email, name: user.name }, { expiresIn: CLIENT_SESSION_EXPIRY }),
             userDetails: {
                 name: user.name,

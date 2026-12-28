@@ -1,6 +1,7 @@
 import Operations from "../../Schema_Models/Operations.js";
 import bcrypt from "bcrypt";
 import { logActivity } from "../../Utils/activityLogger.js";
+import { signOperatorToken } from "../../Utils/AuthToken.js";
 import { filterVisibleManagedUsers } from "../../Utils/clientVisibility.js";
 
 const normalizeEmail = (email) => String(email || "").trim().toLowerCase();
@@ -51,6 +52,7 @@ export async function OperationsLogin(req, res) {
 
           res.json({
                message: "Login successful",
+               operatorToken: signOperatorToken(opUser),
                user: {
                     id: opUser._id,
                     name: opUser.name,

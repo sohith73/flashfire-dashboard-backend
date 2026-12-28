@@ -83,7 +83,7 @@ import AssignResumeToUser from "./Controllers/Admin/AssignResumeToUser.js";
 import AutoLinkResume from "./Controllers/Admin/AutoLinkResume.js";
 import { OperationsLogin, OperationsRegister } from "./Controllers/operations/Login.js";
 import { requestDashboardOtp, verifyDashboardOtp, validateOtpTrust } from "./Controllers/operations/OtpController.js";
-import OperationsHandeling from "./Middlewares/OperationsHandeling.js";
+import RequireOperator from "./Middlewares/RequireOperator.js";
 import GetUserDetails from "./Controllers/operations/GetUserDetails.js";
 import JrCredsStatus from "./Controllers/operations/JrCredsStatus.js";
 import GetUserResumes from "./Controllers/operations/GetUserResumes.js";
@@ -118,6 +118,7 @@ import { ReciveData } from "./Controllers/Extensions/reciveData.js";
 import { extractJobData } from "./Controllers/Extensions/extractJobData.js";
 import ClientLogin from "./Controllers/Extensions/clientLogin.js";
 import { getSpeedyApplyProfile, getSpeedyApplySavedAnswers, saveSpeedyApplyProfile } from "./Controllers/Extensions/speedyApplyProfile.js";
+import { logSpeedyApplyActivity } from "./Controllers/Extensions/speedyApplyActivity.js";
 import { speedyApplyLogin, speedyApplyOperatorLogin, getSpeedyApplyAccessCode, rotateSpeedyApplyAccessCode } from "./Controllers/Extensions/speedyApplyAccess.js";
 import { listSpeedyApplyOptimizedResumes, getSpeedyApplyOptimizedResumePdf } from "./Controllers/Extensions/speedyApplyResumes.js";
 import { listSpeedyApplyCoverLetters, getSpeedyApplyCoverLetterFile, getSpeedyApplyJobCoverLetter } from "./Controllers/Extensions/speedyApplyCoverLetters.js";
@@ -125,7 +126,7 @@ import { getBaseCoverLetter, putBaseCoverLetter } from "./Controllers/operations
 import { generateSpeedyApplyCoverLetter } from "./Controllers/Extensions/speedyApplyCoverLetterWriter.js";
 import SpeedyApplyAuth from "./Middlewares/SpeedyApplyAuth.js";
 import RequireOptimizerAdmin from "./Middlewares/RequireOptimizerAdmin.js";
-import { listAutofillAnswers, saveAutofillAnswer, deleteAutofillAnswer } from "./Controllers/operations/AutofillAnswers.js";
+import { listAutofillActivity, listAutofillAnswers, saveAutofillAnswer, deleteAutofillAnswer } from "./Controllers/operations/AutofillAnswers.js";
 import { listOperatorCodes, createOperatorCode, deleteOperatorCode, listOperatorApplications } from "./Controllers/Extensions/speedyApplyOperators.js";
 import { onboardingTick } from "./src/services/onboardingMailWorker.js";
 import { OnboardingMailStatus, SendOnboardingMailStep } from "./Controllers/OnboardingMailStatus.js";
@@ -714,7 +715,7 @@ app.post("/operations/request-otp", requestDashboardOtp);
 app.post("/operations/verify-otp", verifyDashboardOtp);
 app.post("/operations/validate-otp-trust", validateOtpTrust);
 app.post("/operations/verify-session-key", verifySessionKey);
-app.post("/operations/getUserDetails", OperationsHandeling, GetUserDetails); // login does this for normal users
+app.post("/operations/getUserDetails", RequireOperator, GetUserDetails); // login does this for normal users
 app.post("/operations/user-resumes", GetUserResumes);
 app.post('/operations/alljobs', GetAllJobsOPS);
 app.post('/operations/saved-job-counts', GetSavedJobCounts);
@@ -824,6 +825,7 @@ app.put('/operations/base-cover-letter', requireOpsKey, putBaseCoverLetter);
 app.get('/operations/autofill-answers', LocalTokenValidator, listAutofillAnswers);
 app.put('/operations/autofill-answers', LocalTokenValidator, saveAutofillAnswer);
 app.delete('/operations/autofill-answers/:id', LocalTokenValidator, deleteAutofillAnswer);
+app.get('/operations/autofill-activity', LocalTokenValidator, listAutofillActivity);
 
 //extensions
 app.post('/extension/login', ExtensionLogin);
@@ -860,6 +862,8 @@ app.delete(['/mcp', '/mcp/u/:key'], McpEnabled, handleMcpMethodNotAllowed);
 app.get('/extension/speedyapply/profile', SpeedyApplyAuth, getSpeedyApplyProfile);
 app.post('/extension/speedyapply/profile', SpeedyApplyAuth, saveSpeedyApplyProfile);
 app.get('/extension/speedyapply/saved-answers', SpeedyApplyAuth, getSpeedyApplySavedAnswers);
+// One autofill run, for Operations > Auto fill > Activity log.
+app.post('/extension/speedyapply/activity', SpeedyApplyAuth, logSpeedyApplyActivity);
 // SpeedyApply Ask AI — gpt-4o-mini answers from the client's saved profile.
 // Key is the `auto_fill_chatgpt_API` env var; prompt lives in speedyapplyaiprompts.
 app.get('/extension/speedyapply/ai-config', SpeedyApplyAuth, getSpeedyApplyAiConfig);

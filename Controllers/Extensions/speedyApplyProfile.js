@@ -22,6 +22,7 @@ import { SpeedyApplyOperatorCode } from "../../Schema_Models/SpeedyApplyOperator
 import { SpeedyApplyApplication } from "../../Schema_Models/SpeedyApplyApplication.js";
 import { applicationsFromTracker } from "../../Utils/speedyApplyOperator.js";
 import { mergeSavedAnswers, stampOperator, updateSavedAnswers } from "../../Utils/speedyApplyAnswers.js";
+import { recordAnswerChanges } from "../../Utils/autofillActivity.js";
 import { cleanPortalCreds, encryptPortalCreds, decryptPortalCreds } from "../../Utils/speedyApplyPortalCreds.js";
 
 dotenv.config();
@@ -293,7 +294,13 @@ export async function saveSpeedyApplyProfile(req, res) {
 
   try {
     if (savedAnswers !== undefined) {
-      await updateSavedAnswers(email, (stored) => stampOperator(mergeSavedAnswers(stored, savedAnswers), stored, req.speedyApplyOperator?.email || ""));
+      const by = req.speedyApplyOperator?.email || "";
+      let before = [];
+      const saved = await updateSavedAnswers(email, (stored) => {
+        before = stored;
+        return stampOperator(mergeSavedAnswers(stored, savedAnswers), stored, by);
+      });
+      await recordAnswerChanges(email, before, saved.savedAnswers, { by, learned: true });
     }
     const doc = await SpeedyApplyProfile.findOneAndUpdate(
       { clientEmail: email },

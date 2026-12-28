@@ -37,7 +37,7 @@ const reset = (doc = {}) => { docs = { [CLIENT]: { clientEmail: CLIENT, ...doc }
 const call = async (handler, { body = {}, id, via = "operations" } = {}) => {
   const out = { status: 0, body: null };
   const res = { set: () => res, status: (c) => { out.status = c; return res; }, json: (b) => { out.body = b; return res; } };
-  await handler({ user: { email: CLIENT, via }, authEmail: CLIENT, body, params: { id } }, res);
+  await handler({ user: { email: CLIENT, via, operator: "Asha@flashfirehq" }, authEmail: CLIENT, body, params: { id } }, res);
   return out;
 };
 const find = (r, q) => r.body.answers.find((a) => a.question === q);
@@ -117,7 +117,7 @@ test("a notice period typed on one form shows as the client's detail", async () 
 
 test("setting a detail replaces the older answer to it, and removing it goes back to the profile", async () => {
   reset({ profile: { noticePeriod: "2 weeks" }, savedAnswers: [ans("what is your notice period", "30 days", 3, { field: "noticePeriod", fieldValue: "30 days", profileWas: "2 weeks" })] });
-  let r = await call(saveAutofillAnswer, { body: { field: "noticePeriod", answer: "90 days", operatorEmail: "Asha@flashfirehq" } });
+  let r = await call(saveAutofillAnswer, { body: { field: "noticePeriod", answer: "90 days", operatorEmail: "liar@x.com" } });
   assert.deepEqual([detail(r, "noticePeriod").value, detail(r, "noticePeriod").source, detail(r, "noticePeriod").by], ["90 days", "dashboard", "asha@flashfirehq"]);
   assert.equal(find(r, "what is your notice period").replacedBy, "Notice period");
   assert.equal(r.body.answers.length, 1, "the detail itself is not listed twice");

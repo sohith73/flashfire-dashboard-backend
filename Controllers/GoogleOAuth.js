@@ -61,7 +61,8 @@ import { UserModel } from "../Schema_Models/UserModel.js";
 import { ProfileModel } from "../Schema_Models/ProfileModel.js";
 import Operations from "../Schema_Models/Operations.js";
 import { OAuth2Client } from "google-auth-library";
-import { signAuthToken, normalizeEmail, CLIENT_SESSION_EXPIRY } from "../Utils/AuthToken.js";
+import { signAuthToken, signOperatorToken, normalizeEmail, CLIENT_SESSION_EXPIRY } from "../Utils/AuthToken.js";
+import { filterVisibleManagedUsers } from "../Utils/clientVisibility.js";
 import { hasOpsTools } from "../Utils/opsToolsAccess.js";
 import dotenv from 'dotenv';
 dotenv.config();
@@ -152,6 +153,9 @@ const GoogleOAuth = async (req, res) => {
           // Handle operations user login
           if (useOperations) {
                const tokenNew = signAuthToken({ email: operationsUser.email, name: operationsUser?.name });
+               // Same client list as the password login: names and emails, not bare ids.
+               await operationsUser.populate({ path: 'managedUsers', select: 'userID name email' });
+               const managedUsers = await filterVisibleManagedUsers(operationsUser.managedUsers, operationsUser.email);
 
                return res.status(200).json({
                     message: 'Login Success..!',
@@ -159,15 +163,16 @@ const GoogleOAuth = async (req, res) => {
                          name: operationsUser.name,
                          email: operationsUser.email,
                          role: operationsUser.role,
-                         managedUsers: operationsUser.managedUsers || []
+                         managedUsers
                     },
                     userDetails: {
                          name: operationsUser.name,
                          email: operationsUser.email,
                          role: operationsUser.role,
-                         managedUsers: operationsUser.managedUsers || []
+                         managedUsers
                     },
-                    token: tokenNew
+                    token: tokenNew,
+                    operatorToken: signOperatorToken(operationsUser)
                });
           }
 

@@ -39,6 +39,16 @@ export const OPERATOR_VIEW_EXPIRY = '24h';
  *  (Controllers/operations/GetUserDetails), not the client's own login. */
 export const isOperatorView = (decoded) => decoded?.via === OPERATOR_VIEW;
 
+/**
+ * An operator's own dashboard session. The audience keeps it apart from client
+ * sessions: verifyAuthToken refuses it unless this audience is asked for, so it
+ * never works as a client login, and a client token never works as this one, even
+ * if a client account were registered with an operator's address.
+ */
+export const OPERATOR_AUDIENCE = 'dashboard-operator';
+export const signOperatorToken = (operator) =>
+     signAuthToken({ email: operator.email, id: String(operator._id), aud: OPERATOR_AUDIENCE });
+
 export function signAuthToken(payload, options = {}) {
      return jwt.sign(payload, PRIMARY_SECRET, { expiresIn: '7d', ...options });
 }
